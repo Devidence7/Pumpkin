@@ -262,7 +262,7 @@ impl Behavior for LongJump {
     }
 
     fn can_still_use(&mut self, tick: &mut BrainTick<'_>) -> bool {
-        tick.pose() != EntityPose::Standing
+        tick.mob.get_entity().pose.load() != EntityPose::Standing
             && !tick
                 .state
                 .has_memory_value(types::BREEZE_JUMP_COOLDOWN.id())
@@ -298,7 +298,7 @@ impl Behavior for LongJump {
             tick.state.erase(types::BREEZE_LEAVING_WATER.id());
         }
 
-        let pose = tick.pose();
+        let pose = entity.pose.load();
         if !self.took_off
             && pose == EntityPose::Inhaling
             && !tick
@@ -353,7 +353,10 @@ impl Behavior for LongJump {
 
     fn stop(&mut self, tick: &mut BrainTick<'_>, _timed_out: bool) {
         self.took_off = false;
-        if matches!(tick.pose(), EntityPose::LongJumping | EntityPose::Inhaling) {
+        if matches!(
+            tick.mob.get_entity().pose.load(),
+            EntityPose::LongJumping | EntityPose::Inhaling
+        ) {
             tick.set_pose(EntityPose::Standing);
         }
         // An interrupted jump may never land.
@@ -387,7 +390,7 @@ impl Behavior for Slide {
         let entity = tick.mob.get_entity();
         entity.on_ground.load(Relaxed)
             && !entity.is_in_water()
-            && tick.pose() == EntityPose::Standing
+            && entity.pose.load() == EntityPose::Standing
     }
 
     fn start(&mut self, tick: &mut BrainTick<'_>) {
@@ -499,9 +502,12 @@ mod tests {
     use std::sync::{Arc, atomic::AtomicUsize};
 
     use futures::future::BoxFuture;
+    use pumpkin_data::damage::DamageType;
     use pumpkin_data::dimension::Dimension;
     use pumpkin_data::entity::EntityType;
     use pumpkin_data::environment_attribute::Activity;
+    use pumpkin_data::packet::clientbound::play::SOUND;
+    use pumpkin_protocol::ser::NetworkReadExt;
 
     use super::*;
     use crate::entity::ai::{
@@ -510,7 +516,7 @@ mod tests {
     };
     use crate::entity::{EntityBase, mob::Mob, r#type::from_type};
     use crate::plugin::api::events::entity::entity_pose_change::EntityPoseChangeEvent;
-    use crate::plugin::{EventPriority, EventRwHandler};
+    use crate::plugin::{EventPriority, EventRwHandler, server::packet::PacketSentEvent};
     use crate::server::Server;
 
     struct VetoPose {
@@ -529,6 +535,29 @@ mod tests {
                 if event.entity_id == self.entity_id && event.pose.parse() == Ok(self.pose as u8) {
                     self.attempts.fetch_add(1, Relaxed);
                     event.cancelled = true;
+                }
+            })
+        }
+    }
+
+    struct KillOnJumpSound(Arc<BreezeEntity>);
+
+    impl EventRwHandler<PacketSentEvent> for KillOnJumpSound {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut PacketSentEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async {
+                if event.packet_id == SOUND.0
+                    && event
+                        .payload
+                        .as_ref()
+                        .get_var_int()
+                        .is_ok_and(|id| id.0 == i32::from(Sound::EntityBreezeJump as u16) + 1)
+                {
+                    self.0
+                        .damage(self.0.as_ref(), f32::MAX, DamageType::GENERIC_KILL);
                 }
             })
         }
@@ -781,6 +810,51 @@ mod tests {
         assert_eq!(entity.pose.load(), EntityPose::Standing);
         assert!(!body.living_entity.discard_friction.load(Relaxed));
         assert!(body.brain_has_memory_value(types::BREEZE_SHOOT.id()));
+        server.stop();
+        server.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_jump_sound_listener_can_kill_the_breeze_without_losing_the_death_pose()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (player, _peer) =
+            test_support::java_sound_recipient(&server, &world, "BreezeJumpTest")?;
+        let position = player.get_entity().pos.load();
+        let position = Vector3::new(position.x.floor() + 0.5, 300.0, position.z.floor() + 0.5);
+        let breeze = BreezeEntity::new(Entity::new(world.clone(), position, &EntityType::BREEZE));
+        world.add_entity_silent(breeze.clone());
+        breeze.get_entity().set_pose(EntityPose::Inhaling);
+        server
+            .plugin_manager
+            .register_blocking::<PacketSentEvent, _>(
+                Arc::new(KillOnJumpSound(breeze.clone())),
+                EventPriority::Normal,
+                None,
+            );
+        let body = &breeze.mob_entity;
+        let mut brain = Brain::default();
+        let mut jump = Timed::new(LongJump::default());
+        jump.start_at(world.get_world_age(), jump.inner().max_duration());
+        brain.add_activity(ActivityData::with_priority_start(
+            Activity::Idle,
+            0,
+            vec![Box::new(jump)],
+        ));
+        brain.set(
+            types::BREEZE_JUMP_TARGET,
+            BlockPos::floored_v(position.add_raw(8.0, 0.0, 0.0)),
+        );
+        body.set_brain(brain);
+        assert!(body.living_entity.is_alive());
+        body.tick_brain(breeze.as_ref());
+
+        assert!(!body.living_entity.is_alive());
+        assert!(!breeze.get_entity().is_removed());
+        assert_eq!(breeze.get_entity().pose.load(), EntityPose::Dying);
         server.stop();
         server.shutdown().await;
         Ok(())

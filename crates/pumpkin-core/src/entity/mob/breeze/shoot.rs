@@ -69,7 +69,7 @@ impl Behavior for Shoot {
 
     fn check_extra_start_conditions(&mut self, tick: &mut BrainTick<'_>) -> bool {
         let breeze = tick.mob.get_entity();
-        if tick.pose() != EntityPose::Standing {
+        if breeze.pose.load() != EntityPose::Standing {
             return false;
         }
 
@@ -138,7 +138,7 @@ impl Behavior for Shoot {
     }
 
     fn stop(&mut self, tick: &mut BrainTick<'_>, _timed_out: bool) {
-        if tick.pose() == EntityPose::Shooting {
+        if tick.mob.get_entity().pose.load() == EntityPose::Shooting {
             tick.set_pose(EntityPose::Standing);
         }
         tick.state
