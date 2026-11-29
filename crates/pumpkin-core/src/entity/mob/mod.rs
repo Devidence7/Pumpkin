@@ -1751,7 +1751,8 @@ pub trait Mob: EntityBase + Send + Sync {
     }
 
     fn requires_custom_persistence(&self) -> bool {
-        false
+        let entity = self.get_entity();
+        entity.has_vehicle() || entity.is_leashed()
     }
 
     /// Whether daylight burns this mob. Default: entity tag `burn_in_daylight`.
@@ -1794,6 +1795,17 @@ pub trait Mob: EntityBase + Send + Sync {
 
     fn follow_leash_speed(&self) -> f64 {
         1.0
+    }
+
+    fn mob_can_add_passenger(&self, _passenger: &dyn EntityBase) -> bool {
+        !self.get_entity().has_passengers()
+    }
+
+    fn mob_dismount_location_for_passenger(
+        &self,
+        _passenger: &dyn EntityBase,
+    ) -> Option<Vector3<f64>> {
+        None
     }
 
     fn mob_is_stepping_carefully(&self) -> bool {
@@ -2115,6 +2127,14 @@ pub trait Mob: EntityBase + Send + Sync {
         true
     }
 
+    fn can_stand_on_fluid(&self, _fluid: &pumpkin_data::fluid::Fluid) -> bool {
+        false
+    }
+
+    fn liquid_collision_shape(&self) -> Option<BoundingBox> {
+        None
+    }
+
     fn pushes_entities(&self) -> bool {
         true
     }
@@ -2434,7 +2454,7 @@ pub trait Mob: EntityBase + Send + Sync {
     fn spawn_as_baby(&self) -> bool {
         self.as_ageable().is_some_and(|ageable| {
             ageable.set_baby(true);
-            true
+            ageable.is_baby()
         })
     }
 
@@ -2550,6 +2570,10 @@ pub trait Mob: EntityBase + Send + Sync {
     }
 
     fn as_zombie(&self) -> Option<&zombie::ZombieEntityBase> {
+        None
+    }
+
+    fn as_strider(&self) -> Option<&crate::entity::passive::strider::StriderEntity> {
         None
     }
 
@@ -3065,6 +3089,14 @@ pub trait Mob: EntityBase + Send + Sync {
     }
 }
 impl<T: Mob + Send + 'static> EntityBase for T {
+    fn can_add_passenger(&self, passenger: &dyn EntityBase) -> bool {
+        self.mob_can_add_passenger(passenger)
+    }
+
+    fn dismount_location_for_passenger(&self, passenger: &dyn EntityBase) -> Option<Vector3<f64>> {
+        self.mob_dismount_location_for_passenger(passenger)
+    }
+
     fn is_stepping_carefully(&self) -> bool {
         self.mob_is_stepping_carefully()
     }

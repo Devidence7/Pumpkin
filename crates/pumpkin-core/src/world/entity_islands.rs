@@ -25,7 +25,7 @@ use crate::plugin::api::events::{
     block::entity_block_form::EntityBlockFormEvent,
     entity::{
         EntityBreedEvent, EntityPoseChangeEvent, EntitySpawnEvent, EntityTargetEvent,
-        EntityToggleSitEvent, PigZombieAngerEvent,
+        EntityToggleSitEvent, PigZombieAngerEvent, StriderTemperatureChangeEvent,
     },
     vehicle::vehicle_update::VehicleUpdateEvent,
     world::GenericGameEvent,
@@ -142,6 +142,7 @@ pub fn plugins_observe_entity_ticks(server: &Server) -> bool {
         || plugins.has_handlers::<PigZombieAngerEvent>()
         || plugins.has_handlers::<EntityToggleSitEvent>()
         || plugins.has_handlers::<EntityBlockFormEvent>()
+        || plugins.has_handlers::<StriderTemperatureChangeEvent>()
         || plugins.has_handlers::<EntityPoseChangeEvent>()
         || plugins.has_handlers::<EntitySpawnEvent>()
         || plugins.has_handlers::<GenericGameEvent>()
