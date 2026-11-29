@@ -259,6 +259,87 @@ mod tests {
     use super::*;
     use crate::entity::{ai::test_support, r#type::load_entity};
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deflected_breeze_charge_sends_power_to_tracked_java_viewer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::plugin::{
+            BoxFuture, EventPriority, EventRwHandler, server::packet::PacketSentEvent,
+        };
+        use crate::server::Server;
+        use pumpkin_data::{dimension::Dimension, packet::clientbound::play::PROJECTILE_POWER};
+        use pumpkin_protocol::ser::NetworkReadExt;
+        use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
+        use std::sync::atomic::AtomicUsize;
+
+        struct PowerUpdates {
+            entity_id: i32,
+            count: AtomicUsize,
+        }
+
+        impl EventRwHandler<PacketSentEvent> for PowerUpdates {
+            fn handle<'a>(
+                &'a self,
+                _server: &'a Arc<Server>,
+                event: &'a mut PacketSentEvent,
+            ) -> BoxFuture<'a, ()> {
+                Box::pin(async {
+                    if event.packet_id == PROJECTILE_POWER.0
+                        && event
+                            .payload
+                            .as_ref()
+                            .get_var_int()
+                            .is_ok_and(|id| id.0 == self.entity_id)
+                    {
+                        self.count.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            }
+        }
+
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "ChargeTest")?;
+        let position = Vector3::new(8.5, 64.0, 8.5);
+        player.get_entity().set_pos(position);
+        let charge = load_entity(
+            &EntityType::BREEZE_WIND_CHARGE,
+            position,
+            &NbtCompound::new(),
+            &world,
+        );
+        let entity = charge.get_entity();
+        let chunk = entity.chunk_pos.load();
+        player.watched_section.store(Cylindrical::new(
+            chunk,
+            std::num::NonZeroU8::new(8).ok_or("Missing view distance")?,
+        ));
+        player
+            .chunk_sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_sent_out_of_band(chunk);
+        world.entity_tracker.add_entity(&charge, &world);
+        assert!(
+            world
+                .entity_tracker
+                .is_tracked_by_any_player(entity.entity_id)
+        );
+        let updates = Arc::new(PowerUpdates {
+            entity_id: entity.entity_id,
+            count: AtomicUsize::new(0),
+        });
+        server
+            .plugin_manager
+            .register_blocking(updates.clone(), EventPriority::Normal, None);
+
+        charge.on_deflection(true);
+
+        assert_eq!(updates.count.load(Ordering::Relaxed), 1);
+        server.shutdown().await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn old_wind_charges_load_without_acceleration_and_keep_explicit_values()
     -> Result<(), Box<dyn std::error::Error>> {

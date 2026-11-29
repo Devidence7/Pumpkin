@@ -17,7 +17,6 @@ use pumpkin_data::{Block, BlockState, BlockStateId};
 use pumpkin_macros::pumpkin_block_from_tag;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::world::BlockFlags;
-use rand::random;
 
 type FenceGateProperties = pumpkin_data::block_properties::OakFenceGateLikeProperties;
 
@@ -152,13 +151,8 @@ impl BlockBehaviour for FenceGateBlock {
             return;
         }
         let position = args.position.to_centered_f64();
-        args.world.play_sound_fine(
-            get_sound(block, props.open),
-            SoundCategory::Blocks,
-            &position,
-            1.0,
-            random::<f32>() * 0.1 + 0.9,
-        );
+        args.world
+            .play_block_toggle_sound(get_sound(block, props.open), *args.position);
         let event = if props.open {
             pumpkin_data::game_event::GameEvent::BlockOpen
         } else {

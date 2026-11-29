@@ -17,7 +17,6 @@ use pumpkin_macros::pumpkin_block_from_tag;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::tick::TickPriority;
 use pumpkin_world::world::BlockFlags;
-use rand::random;
 use std::sync::Arc;
 
 type TrapDoorProperties = pumpkin_data::block_properties::OakTrapdoorLikeProperties;
@@ -57,13 +56,7 @@ fn toggle_trapdoor(player: Option<&Player>, world: &Arc<World>, block_pos: &Bloc
     if let Some(player) = player {
         world.play_block_sound_expect(player, sound, SoundCategory::Blocks, *block_pos);
     } else {
-        world.play_sound_fine(
-            sound,
-            SoundCategory::Blocks,
-            &block_pos.to_centered_f64(),
-            1.0,
-            random::<f32>() * 0.1 + 0.9,
-        );
+        world.play_block_toggle_sound(sound, *block_pos);
     }
 
     let game_event = if trapdoor_props.open {

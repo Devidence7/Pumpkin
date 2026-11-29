@@ -12,7 +12,6 @@ use pumpkin_macros::pumpkin_block_from_tag;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::world::BlockAccessor;
 use pumpkin_world::world::BlockFlags;
-use rand::random;
 use std::sync::Arc;
 
 use crate::block::BlockBehaviour;
@@ -225,13 +224,7 @@ impl DoorBlock {
             );
         }
 
-        world.play_sound_fine(
-            get_sound(block, open),
-            SoundCategory::Blocks,
-            &block_pos.to_centered_f64(),
-            1.0,
-            random::<f32>() * 0.1 + 0.9,
-        );
+        world.play_block_toggle_sound(get_sound(block, open), *block_pos);
         let game_event = if open {
             pumpkin_data::game_event::GameEvent::BlockOpen
         } else {
