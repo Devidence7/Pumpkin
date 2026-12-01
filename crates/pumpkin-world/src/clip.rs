@@ -242,7 +242,13 @@ fn clip_block_shapes(
             && world_min.z <= probe.z
             && probe.z < world_max.z
         {
-            let face = BlockDirection::get_nearest(-delta.x, -delta.y, -delta.z);
+            // Direction.getApproximateNearest narrows the delta before selecting its opposite face.
+            let face = BlockDirection::get_nearest(
+                f64::from(delta.x as f32),
+                f64::from(delta.y as f32),
+                f64::from(delta.z as f32),
+            )
+            .opposite();
             return Some((probe_fraction, face, probe, true));
         }
 
@@ -619,6 +625,25 @@ mod tests {
         assert!(toward.is_inside);
         assert_eq!(toward.block_pos, floor);
         assert_eq!(BlockPos::floored_v(toward.location), floor);
+
+        let inside = Vector3::new(0.5, 0.5, 0.5);
+        let diagonal = world.clip(&ClipContext::new(
+            inside,
+            inside.add_raw(1.000_000_01, 1.0, 0.0),
+            ClipBlock::Collider,
+            ClipFluid::None,
+        ));
+        assert!(diagonal.is_inside);
+        assert_eq!(diagonal.direction, BlockDirection::Down);
+
+        let x_dominant = world.clip(&ClipContext::new(
+            inside,
+            inside.add_raw(1.01, 1.0, 0.0),
+            ClipBlock::Collider,
+            ClipFluid::None,
+        ));
+        assert!(x_dominant.is_inside);
+        assert_eq!(x_dominant.direction, BlockDirection::West);
     }
 
     #[test]

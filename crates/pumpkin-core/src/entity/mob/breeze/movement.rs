@@ -321,6 +321,9 @@ impl Behavior for LongJump {
             tick.set_pose(EntityPose::LongJumping);
             tick.defer(move |mob| {
                 let living = &mob.get_mob_entity().living_entity;
+                if !living.is_alive() {
+                    return;
+                }
                 let entity = &living.entity;
                 entity.yaw.store(entity.body_yaw.load());
                 living.discard_friction.store(true, Relaxed);
@@ -499,7 +502,7 @@ impl Behavior for SlideToTargetSink {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, atomic::AtomicUsize};
+    use std::sync::{Arc, OnceLock, atomic::AtomicUsize};
 
     use futures::future::BoxFuture;
     use pumpkin_data::damage::DamageType;
@@ -540,7 +543,10 @@ mod tests {
         }
     }
 
-    struct KillOnJumpSound(Arc<BreezeEntity>);
+    struct KillOnJumpSound {
+        breeze: Arc<BreezeEntity>,
+        death_velocity: OnceLock<Vector3<f64>>,
+    }
 
     impl EventRwHandler<PacketSentEvent> for KillOnJumpSound {
         fn handle<'a>(
@@ -556,8 +562,10 @@ mod tests {
                         .get_var_int()
                         .is_ok_and(|id| id.0 == i32::from(Sound::EntityBreezeJump as u16) + 1)
                 {
-                    self.0
-                        .damage(self.0.as_ref(), f32::MAX, DamageType::GENERIC_KILL);
+                    self.breeze
+                        .damage(self.breeze.as_ref(), f32::MAX, DamageType::GENERIC_KILL);
+                    self.death_velocity
+                        .get_or_init(|| self.breeze.get_entity().velocity.load());
                 }
             })
         }
@@ -816,7 +824,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_jump_sound_listener_can_kill_the_breeze_without_losing_the_death_pose()
+    async fn a_jump_sound_listener_can_kill_the_breeze_before_takeoff()
     -> Result<(), Box<dyn std::error::Error>> {
         let folder = tempfile::tempdir()?;
         let server = test_support::server(&folder).await?;
@@ -828,13 +836,13 @@ mod tests {
         let breeze = BreezeEntity::new(Entity::new(world.clone(), position, &EntityType::BREEZE));
         world.add_entity_silent(breeze.clone());
         breeze.get_entity().set_pose(EntityPose::Inhaling);
+        let listener = Arc::new(KillOnJumpSound {
+            breeze: breeze.clone(),
+            death_velocity: OnceLock::new(),
+        });
         server
             .plugin_manager
-            .register_blocking::<PacketSentEvent, _>(
-                Arc::new(KillOnJumpSound(breeze.clone())),
-                EventPriority::Normal,
-                None,
-            );
+            .register_blocking::<PacketSentEvent, _>(listener.clone(), EventPriority::Normal, None);
         let body = &breeze.mob_entity;
         let mut brain = Brain::default();
         let mut jump = Timed::new(LongJump::default());
@@ -855,6 +863,11 @@ mod tests {
         assert!(!body.living_entity.is_alive());
         assert!(!breeze.get_entity().is_removed());
         assert_eq!(breeze.get_entity().pose.load(), EntityPose::Dying);
+        assert_eq!(
+            Some(&breeze.get_entity().velocity.load()),
+            listener.death_velocity.get(),
+        );
+        assert!(!body.living_entity.discard_friction.load(Relaxed));
         server.stop();
         server.shutdown().await;
         Ok(())

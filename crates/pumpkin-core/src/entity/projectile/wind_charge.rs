@@ -269,11 +269,11 @@ mod tests {
         use pumpkin_data::{dimension::Dimension, packet::clientbound::play::PROJECTILE_POWER};
         use pumpkin_protocol::ser::NetworkReadExt;
         use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Mutex, PoisonError};
 
         struct PowerUpdates {
             entity_id: i32,
-            count: AtomicUsize,
+            powers: Mutex<Vec<Option<f64>>>,
         }
 
         impl EventRwHandler<PacketSentEvent> for PowerUpdates {
@@ -283,14 +283,15 @@ mod tests {
                 event: &'a mut PacketSentEvent,
             ) -> BoxFuture<'a, ()> {
                 Box::pin(async {
-                    if event.packet_id == PROJECTILE_POWER.0
-                        && event
-                            .payload
-                            .as_ref()
-                            .get_var_int()
-                            .is_ok_and(|id| id.0 == self.entity_id)
-                    {
-                        self.count.fetch_add(1, Ordering::Relaxed);
+                    if event.packet_id != PROJECTILE_POWER.0 {
+                        return;
+                    }
+                    let mut payload = event.payload.as_ref();
+                    if payload.get_var_int().is_ok_and(|id| id.0 == self.entity_id) {
+                        self.powers
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(payload.get_f64().ok());
                     }
                 })
             }
@@ -327,7 +328,7 @@ mod tests {
         );
         let updates = Arc::new(PowerUpdates {
             entity_id: entity.entity_id,
-            count: AtomicUsize::new(0),
+            powers: Mutex::new(Vec::new()),
         });
         server
             .plugin_manager
@@ -335,7 +336,13 @@ mod tests {
 
         charge.on_deflection(true);
 
-        assert_eq!(updates.count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *updates
+                .powers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            [Some(0.1)],
+        );
         server.shutdown().await;
         Ok(())
     }
