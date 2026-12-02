@@ -1,0 +1,52 @@
+name: Android shutdown regression probe
+
+on:
+  push:
+    branches:
+      - ci/android-plugin-shutdown
+
+permissions:
+  contents: read
+
+jobs:
+  shutdown-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_NDK_PLATFORM: "24"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: b43c3567fca9c5ab36eae6e80ee72f5a00980d28
+          persist-credentials: false
+      - name: Verify the tested commit
+        run: test "$(git rev-parse HEAD)" = b43c3567fca9c5ab36eae6e80ee72f5a00980d28
+      - run: rustup target add aarch64-linux-android
+      - uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r30
+      - run: cargo install cargo-ndk --locked
+      - name: Compile the Android test binary
+        run: cargo ndk -t arm64-v8a test --locked -p pumpkin-plugin-runtime --lib --no-run
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run only shutdown_drains_accepted_work on Android
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          force-avd-creation: false
+          emulator-options: -no-snapshot-load -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          script: |
+            adb shell getprop ro.product.cpu.abilist
+            cargo ndk -t arm64-v8a test --locked -p pumpkin-plugin-runtime --lib tests::shutdown_drains_accepted_work -- --exact > "$RUNNER_TEMP/android-shutdown-test.log" 2>&1 || { cat "$RUNNER_TEMP/android-shutdown-test.log"; exit 1; }
+            cat "$RUNNER_TEMP/android-shutdown-test.log"
+            grep -E '^running 1 test[[:space:]]*$' "$RUNNER_TEMP/android-shutdown-test.log"
+            grep -E '^test tests::shutdown_drains_accepted_work \.\.\. ok[[:space:]]*$' "$RUNNER_TEMP/android-shutdown-test.log"
