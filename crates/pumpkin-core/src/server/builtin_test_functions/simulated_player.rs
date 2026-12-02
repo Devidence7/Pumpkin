@@ -217,3 +217,86 @@ pub(super) async fn test_simulated_player_actions(test: GameTestContext) -> Game
     test.succeed();
     Ok(())
 }
+
+pub(super) async fn test_use_remainder_preserves_overflow(
+    test: GameTestContext,
+) -> GameTestResult<()> {
+    use pumpkin_data::data_component_impl::UseRemainderImpl;
+    use pumpkin_inventory::player::player_inventory::PlayerInventory;
+    use pumpkin_util::math::position::BlockPos;
+
+    test.set_dimensions(15, 5, 5).await?;
+    test.build_floor(15, 5, &Block::STONE).await?;
+    let world = server_world(&test)?;
+    let mut food = ItemStack::new(2, &Item::HONEY_BOTTLE);
+    food.set_data_component(UseRemainderImpl {
+        remainder: Some(ItemStack::new(2, &Item::GLASS_BOTTLE)),
+    });
+    let max_bottles = ItemStack::new(1, &Item::GLASS_BOTTLE).get_max_stack_size();
+
+    let mut cases = Vec::new();
+    for (name, x, free) in [("Notch", 2, 1), ("jeb_", 7, 0), ("deadmau5", 12, 2)] {
+        let simulation = test
+            .spawn_simulated_player(
+                name,
+                Vector3::new(f64::from(x) + 0.5, 1.0, 2.5),
+                GameMode::Survival,
+            )
+            .await?;
+        simulation.set_selected_hotbar_slot(4)?;
+        simulation.set_held_item(Hand::Right, food.clone())?;
+        let player = world
+            .get_player_by_id(simulation.entity_id())
+            .ok_or_else(|| GameTestError::World("Simulated player is missing".to_string()))?;
+        let inventory = player.inventory();
+        let filler = ItemStack::new(1, &Item::STONE);
+        for slot in (0..PlayerInventory::MAIN_SIZE).filter(|slot| *slot != 4) {
+            inventory.set_slot(slot, filler.clone());
+        }
+        inventory.set_slot(1, ItemStack::new(max_bottles - free, &Item::GLASS_BOTTLE));
+        cases.push((player, BlockPos::new(x, 2, 2), free));
+    }
+
+    for (player, _, _) in &cases {
+        let held = player.inventory().held_item();
+        player
+            .living_entity
+            .set_active_hand(Hand::Right, held.clone(), held.get_max_use_time());
+    }
+    let waiting = cases.clone();
+    test.start_sequence()
+        .then_wait_until(move |test| {
+            let cases = waiting.clone();
+            async move {
+                test.assert_true(
+                    cases.iter().all(|(player, _, _)| {
+                        let held = player.inventory().held_item();
+                        held.item == &Item::HONEY_BOTTLE && held.item_count == 1
+                    }),
+                    "Every player must finish consuming one of the two honey bottles",
+                )
+            }
+        })
+        .then_execute(move |test| {
+            let cases = cases.clone();
+            async move {
+                for (player, position, free) in cases {
+                    let stored = player.inventory().get_slot(1);
+                    test.assert_true(
+                        stored.item == &Item::GLASS_BOTTLE && stored.item_count == max_bottles,
+                        format!("Bottle stack did not fill with {free} free spaces"),
+                    )?;
+                    test.assert_item_entity_count(
+                        "minecraft:glass_bottle",
+                        &position,
+                        2.0,
+                        u32::from(2 - free),
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+        })
+        .then_succeed();
+    Ok(())
+}
