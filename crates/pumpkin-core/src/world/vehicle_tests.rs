@@ -14,7 +14,7 @@ use pumpkin_protocol::{
     bedrock::client::set_actor_data::entity_data_flag, java::client::play::CSoundEffect,
     packet::MultiVersionJavaPacket, ser::NetworkReadExt,
 };
-use pumpkin_util::math::{vector2::Vector2, vector3::Vector3};
+use pumpkin_util::math::{position::BlockPos, vector2::Vector2, vector3::Vector3};
 use pumpkin_world::chunk::ChunkData;
 
 use crate::{
@@ -27,10 +27,16 @@ use crate::{
     plugin::{
         BoxFuture, EventPriority, EventRwHandler,
         api::events::{
-            entity::{
-                entity_dismount::EntityDismountEvent, entity_mount::EntityMountEvent,
-                entity_pose_change::EntityPoseChangeEvent,
+            Payload,
+            block::{
+                block_break::BlockBreakEvent, block_drop_item::BlockDropItemEvent,
+                block_physics::BlockPhysicsEvent, block_redstone::BlockRedstoneEvent,
+                cauldron_level_change::CauldronLevelChangeEvent,
             },
+            entity::{
+                entity_dismount::EntityDismountEvent, entity_pose_change::EntityPoseChangeEvent,
+            },
+            player::player_statistic_increment::PlayerStatisticIncrementEvent,
             vehicle::vehicle_exit::VehicleExitEvent,
             world::generic_game::GenericGameEvent,
         },
@@ -614,58 +620,121 @@ async fn ordinary_vehicle_interaction_switches_mounts_after_an_allowed_exit() ->
         }
     }
 
+    for cart_target in [false, true] {
+        let directory = tempfile::tempdir()?;
+        let (server, world) = vehicle_world(&directory).await?;
+        let (rider, _peer) = java_rider(&server, &world, "Notch")?;
+        let player = rider.get_entity();
+        player.set_pos(CENTER);
+        let start = Arc::new(BoatEntity::new(Entity::new(
+            world.clone(),
+            CENTER,
+            &EntityType::OAK_BOAT,
+        )));
+        let destination = CENTER.add_raw(2.0, 0.0, 0.0);
+        let target: Arc<dyn EntityBase> = if cart_target {
+            Arc::new(AbstractMinecart::from_entity(Entity::new(
+                world.clone(),
+                destination,
+                &EntityType::MINECART,
+            )))
+        } else {
+            Arc::new(BoatEntity::new(Entity::new(
+                world.clone(),
+                destination,
+                &EntityType::BAMBOO_CHEST_RAFT,
+            )))
+        };
+        world.spawn_entity(start.clone());
+        world.spawn_entity(target.clone());
+        let old = start.get_entity();
+        old.add_passenger(start.clone(), rider.clone());
+        assert_mounted(old, player);
+        let veto = Arc::new(VetoExit(AtomicBool::new(true)));
+        server
+            .plugin_manager
+            .register_blocking::<EntityDismountEvent, _>(veto.clone(), EventPriority::Normal, None);
+        let mut hand = ItemStack::EMPTY.clone();
+        let old_id = rider.teleport_id_count.load(Ordering::Relaxed);
+
+        assert_eq!(target.interact(&rider, &mut hand), cart_target);
+        assert_mounted(old, player);
+        assert!(!target.get_entity().has_passengers());
+        assert_eq!(rider.teleport_id_count.load(Ordering::Relaxed), old_id);
+
+        veto.0.store(false, Ordering::Relaxed);
+        let veto_mount = Arc::new(VetoMount(AtomicBool::new(true)));
+        server
+            .plugin_manager
+            .register_blocking::<EntityMountEvent, _>(
+                veto_mount.clone(),
+                EventPriority::Normal,
+                None,
+            );
+        let old_revision = player.riding_revision();
+        let old_cooldown = player.riding_cooldown.load(Ordering::Relaxed);
+        assert_eq!(target.interact(&rider, &mut hand), cart_target);
+        assert_mounted(old, player);
+        assert!(!target.get_entity().has_passengers());
+        assert_eq!(player.riding_revision(), old_revision);
+        assert_eq!(player.riding_cooldown.load(Ordering::Relaxed), old_cooldown);
+        assert_eq!(rider.teleport_id_count.load(Ordering::Relaxed), old_id);
+
+        veto_mount.0.store(false, Ordering::Relaxed);
+        assert!(target.interact(&rider, &mut hand));
+        assert!(!old.has_passengers());
+        assert_mounted(target.get_entity(), player);
+        assert_switch_placement(&rider, target.get_entity(), destination, old_id);
+        world.level.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vehicle_switch_keeps_source_when_destination_fills_during_mount_event() -> TestResult {
+    use crate::plugin::api::events::entity::entity_mount::EntityMountEvent;
+
     let directory = tempfile::tempdir()?;
     let (server, world) = vehicle_world(&directory).await?;
     let (rider, _peer) = java_rider(&server, &world, "Notch")?;
-    let player = rider.get_entity();
-    player.set_pos(CENTER);
-    let start = Arc::new(BoatEntity::new(Entity::new(
+    let source = Arc::new(BoatEntity::new(Entity::new(
         world.clone(),
         CENTER,
         &EntityType::OAK_BOAT,
     )));
-    let destination = CENTER.add_raw(2.0, 0.0, 0.0);
-    let target = Arc::new(BoatEntity::new(Entity::new(
+    let position = CENTER.add_raw(2.0, 0.0, 0.0);
+    let target = Arc::new(AbstractMinecart::from_entity(Entity::new(
         world.clone(),
-        destination,
-        &EntityType::BAMBOO_CHEST_RAFT,
+        position,
+        &EntityType::MINECART,
     )));
-    world.spawn_entity(start.clone());
-    world.spawn_entity(target.clone());
-    let old = start.get_entity();
-    old.add_passenger(start.clone(), rider.clone());
-    assert_mounted(old, player);
-    let veto = Arc::new(VetoExit(AtomicBool::new(true)));
+    assert!(world.spawn_entity(source.clone()));
+    assert!(world.spawn_entity(target.clone()));
+    rider.get_entity().set_pos(CENTER);
+    source
+        .get_entity()
+        .add_passenger(source.clone(), rider.clone());
+
+    let occupant = PigEntity::new(Entity::new(world.clone(), position, &EntityType::PIG));
+    assert!(world.spawn_entity(occupant.clone()));
     server
         .plugin_manager
-        .register_blocking::<EntityDismountEvent, _>(veto.clone(), EventPriority::Normal, None);
-    let mut hand = ItemStack::EMPTY.clone();
-    let old_id = rider.teleport_id_count.load(Ordering::Relaxed);
+        .register_blocking::<EntityMountEvent, _>(
+            Arc::new(FillLastSeat {
+                original: rider.entity_id(),
+                vehicle: target.clone(),
+                competitor: occupant.clone(),
+            }),
+            EventPriority::Normal,
+            None,
+        );
 
-    assert!(!target.interact(&rider, &mut hand));
-    assert_mounted(old, player);
-    assert!(!target.get_entity().has_passengers());
-    assert_eq!(rider.teleport_id_count.load(Ordering::Relaxed), old_id);
-
-    veto.0.store(false, Ordering::Relaxed);
-    let veto_mount = Arc::new(VetoMount(AtomicBool::new(true)));
-    server
-        .plugin_manager
-        .register_blocking::<EntityMountEvent, _>(veto_mount.clone(), EventPriority::Normal, None);
-    let old_revision = player.riding_revision();
-    let old_cooldown = player.riding_cooldown.load(Ordering::Relaxed);
-    assert!(!target.interact(&rider, &mut hand));
-    assert_mounted(old, player);
-    assert!(!target.get_entity().has_passengers());
-    assert_eq!(player.riding_revision(), old_revision);
-    assert_eq!(player.riding_cooldown.load(Ordering::Relaxed), old_cooldown);
-    assert_eq!(rider.teleport_id_count.load(Ordering::Relaxed), old_id);
-
-    veto_mount.0.store(false, Ordering::Relaxed);
-    assert!(target.interact(&rider, &mut hand));
-    assert!(!old.has_passengers());
-    assert_mounted(target.get_entity(), player);
-    assert_switch_placement(&rider, target.get_entity(), destination, old_id);
+    assert!(target.interact(
+        &rider,
+        &mut pumpkin_data::item_stack::ItemStack::EMPTY.clone()
+    ));
+    assert_mounted(source.get_entity(), rider.get_entity());
+    assert_mounted(target.get_entity(), occupant.get_entity());
     world.level.shutdown().await;
     Ok(())
 }
@@ -692,6 +761,71 @@ fn assert_switch_placement(
             .unwrap_or_else(PoisonError::into_inner),
         Some((old_teleport_id.wrapping_add(1).into(), position))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vehicle_switch_preserves_movement_from_the_source_dismount_event() -> TestResult {
+    struct MoveOnDismount {
+        rider: Arc<crate::entity::player::Player>,
+        position: Vector3<f64>,
+    }
+
+    impl EventRwHandler<GenericGameEvent> for MoveOnDismount {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut GenericGameEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async {
+                if event.event_key == GameEvent::EntityDismount.name() {
+                    self.rider.get_entity().set_pos(self.position);
+                }
+            })
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let (server, world) = vehicle_world(&directory).await?;
+    let (rider, _peer) = java_rider(&server, &world, "Notch")?;
+    rider.get_entity().set_pos(CENTER);
+    let source = Arc::new(BoatEntity::new(Entity::new(
+        world.clone(),
+        CENTER,
+        &EntityType::OAK_BOAT,
+    )));
+    let target = Arc::new(AbstractMinecart::from_entity(Entity::new(
+        world.clone(),
+        CENTER.add_raw(2.0, 0.0, 0.0),
+        &EntityType::MINECART,
+    )));
+    assert!(world.spawn_entity(source.clone()));
+    assert!(world.spawn_entity(target.clone()));
+    source
+        .get_entity()
+        .add_passenger(source.clone(), rider.clone());
+    let old_id = rider.teleport_id_count.load(Ordering::Relaxed);
+    let position = CENTER.add_raw(0.0, 3.0, 0.0);
+    server
+        .plugin_manager
+        .register_blocking::<GenericGameEvent, _>(
+            Arc::new(MoveOnDismount {
+                rider: rider.clone(),
+                position,
+            }),
+            EventPriority::Normal,
+            None,
+        );
+
+    assert!(target.interact(
+        &rider,
+        &mut pumpkin_data::item_stack::ItemStack::EMPTY.clone()
+    ));
+    assert!(!source.get_entity().has_passengers());
+    assert_mounted(target.get_entity(), rider.get_entity());
+    assert_eq!(rider.get_entity().pos.load(), position);
+    assert_eq!(rider.teleport_id_count.load(Ordering::Relaxed), old_id);
+    world.level.shutdown().await;
+    Ok(())
 }
 
 pub(super) fn queue_vehicle_position(
@@ -2122,50 +2256,231 @@ async fn automatic_vehicle_boarding_rechecks_rider_eligibility() -> TestResult {
         }
     }
 
+    for kind in [&EntityType::OAK_BOAT, &EntityType::MINECART] {
+        let directory = tempfile::tempdir()?;
+        let (server, world) = vehicle_world(&directory).await?;
+        let chunk = Vector2::new(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(chunk, ChunkData::empty_sync(0, 0));
+        *world
+            .active_chunks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(std::iter::once(chunk).collect());
+        let base = Entity::new(world.clone(), CENTER, kind);
+        base.set_has_no_gravity(true);
+        let vehicle: Arc<dyn EntityBase> = if kind == &EntityType::OAK_BOAT {
+            Arc::new(BoatEntity::new(base))
+        } else {
+            Arc::new(AbstractMinecart::from_entity(base))
+        };
+        let pig = PigEntity::new(Entity::new(
+            world.clone(),
+            CENTER.add_raw(0.25, 0.0, 0.0),
+            &EntityType::PIG,
+        ));
+        world.spawn_entity(vehicle.clone());
+        world.spawn_entity(pig.clone());
+        let listener = Arc::new(SneakOnEnter {
+            rider: pig.clone(),
+            ran: AtomicBool::new(false),
+        });
+        server
+            .plugin_manager
+            .register_blocking::<VehicleEnterEvent, _>(
+                listener.clone(),
+                EventPriority::Normal,
+                None,
+            );
+        let entity = vehicle.get_entity();
+        let tick = || {
+            entity.set_pos(CENTER);
+            if kind == &EntityType::MINECART {
+                entity.velocity.store(Vector3::new(0.2, 0.0, 0.0));
+            }
+            vehicle.tick(vehicle.as_ref(), &server);
+        };
+
+        assert!(pig.can_ride(vehicle.as_ref()));
+        tick();
+        assert!(listener.ran.load(Ordering::Relaxed));
+        assert!(pig.get_entity().is_sneaking());
+        assert!(
+            !vehicle.is_vehicle(),
+            "{} linked an ineligible rider",
+            kind.resource_name
+        );
+        assert!(!pig.is_passenger());
+
+        pig.get_entity().set_sneaking(false);
+        tick();
+        assert_mounted(entity, pig.get_entity());
+        world.level.shutdown().await;
+    }
+    Ok(())
+}
+
+struct ObserveVehicleContact;
+
+impl<E: crate::plugin::Payload> EventRwHandler<E> for ObserveVehicleContact {
+    fn handle<'a>(&'a self, _server: &'a Arc<Server>, _event: &'a mut E) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vehicle_ticks_with_unbounded_actions_request_serial_execution() -> TestResult {
+    use super::entity_islands::{EntityReach, plugins_observe_entity_ticks, resolve};
+
+    let folder = tempfile::tempdir()?;
+    let (server, world) = vehicle_world(&folder).await?;
+    let config = pumpkin_config::world::EntityIslandsConfig::default();
+    let runs_parallel = |kind| {
+        let cart = AbstractMinecart::from_entity(Entity::new(world.clone(), CENTER, kind));
+        resolve(vec![EntityReach::of(&cart, &config)], &config).is_some()
+    };
+    assert!(runs_parallel(&EntityType::HOPPER_MINECART));
+    assert!(!runs_parallel(&EntityType::TNT_MINECART));
+    assert!(!runs_parallel(&EntityType::COMMAND_BLOCK_MINECART));
+    assert!(runs_parallel(&EntityType::MINECART));
+    assert!(!plugins_observe_entity_ticks(&server));
+    register_vehicle_contact_listener::<
+        crate::plugin::api::events::entity::entity_mount::EntityMountEvent,
+    >(&server);
+    assert!(plugins_observe_entity_ticks(&server));
+    world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vehicle_history_reaches_unbounded_block_break_listeners() -> TestResult {
+    exercise_vehicle_history_listener(
+        register_vehicle_contact_listener::<BlockBreakEvent>,
+        &[&Block::LILY_PAD, &Block::POWDER_SNOW],
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vehicle_history_reaches_unbounded_block_drop_listeners() -> TestResult {
+    exercise_vehicle_history_listener(
+        register_vehicle_contact_listener::<BlockDropItemEvent>,
+        &[&Block::LILY_PAD],
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vehicle_history_reaches_unbounded_block_physics_listeners() -> TestResult {
+    exercise_vehicle_history_listener(
+        register_vehicle_contact_listener::<BlockPhysicsEvent>,
+        &[&Block::LILY_PAD, &Block::STONE_PRESSURE_PLATE],
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vehicle_history_reaches_unbounded_block_redstone_listeners() -> TestResult {
+    exercise_vehicle_history_listener(
+        register_vehicle_contact_listener::<BlockRedstoneEvent>,
+        &[&Block::STONE_PRESSURE_PLATE],
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vehicle_history_reaches_unbounded_cauldron_listeners() -> TestResult {
+    exercise_vehicle_history_listener(
+        register_vehicle_contact_listener::<CauldronLevelChangeEvent>,
+        &[&Block::WATER_CAULDRON, &Block::POWDER_SNOW_CAULDRON],
+    )
+    .await
+}
+
+fn register_vehicle_contact_listener<E>(server: &Server)
+where
+    E: Payload + Send + Sync + 'static,
+    ObserveVehicleContact: EventRwHandler<E>,
+{
+    server.plugin_manager.register_blocking::<E, _>(
+        Arc::new(ObserveVehicleContact),
+        EventPriority::Normal,
+        None,
+    );
+}
+
+async fn exercise_vehicle_history_listener(
+    register_listener: fn(&Server),
+    blocks: &[&Block],
+) -> TestResult {
+    use super::entity_islands::{self, BlockWriteCheck, EntityReach, TickReach};
+    use pumpkin_util::math::boundingbox::BoundingBox;
+
     let directory = tempfile::tempdir()?;
     let (server, world) = vehicle_world(&directory).await?;
-    let chunk = Vector2::new(0, 0);
-    world
-        .level
-        .loaded_chunks
-        .insert(chunk, ChunkData::empty_sync(0, 0));
-    *world
-        .active_chunks
-        .write()
-        .unwrap_or_else(PoisonError::into_inner) = Arc::new(std::iter::once(chunk).collect());
-    let base = Entity::new(world.clone(), CENTER, &EntityType::OAK_BOAT);
-    base.set_has_no_gravity(true);
-    let vehicle = Arc::new(BoatEntity::new(base));
-    let pig = PigEntity::new(Entity::new(
+    let center = ChunkData::empty_sync(0, 0);
+    center.set_block_absolute_y(8, 64, 8, Block::POWDER_SNOW.default_state.id);
+    for (x, z) in (0..=3).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
+        let chunk = if (x, z) == (0, 0) {
+            center.clone()
+        } else {
+            ChunkData::empty_sync(x, z)
+        };
+        world.level.loaded_chunks.insert(Vector2::new(x, z), chunk);
+    }
+    let shift = Vector3::new(19.0, 0.0, 0.0);
+    let vehicle = TestContactVehicle(Entity::new(
         world.clone(),
-        CENTER.add_raw(0.25, 0.0, 0.0),
-        &EntityType::PIG,
+        CENTER + shift,
+        &EntityType::MINECART,
     ));
-    world.spawn_entity(vehicle.clone());
-    world.spawn_entity(pig.clone());
-    let listener = Arc::new(SneakOnEnter {
-        rider: pig.clone(),
-        ran: AtomicBool::new(false),
-    });
-    server
-        .plugin_manager
-        .register_blocking::<VehicleEnterEvent, _>(listener.clone(), EventPriority::Normal, None);
-    let entity = vehicle.get_entity();
-    let tick = || {
-        entity.set_pos(CENTER);
-        vehicle.tick(vehicle.as_ref(), &server);
+    vehicle
+        .get_entity()
+        .fire_ticks
+        .store(100, Ordering::Relaxed);
+    let config = pumpkin_config::world::EntityIslandsConfig {
+        unaudited_reach: 0.0,
+        ..Default::default()
     };
-
-    assert!(pig.can_ride(vehicle.as_ref()));
-    tick();
-    assert!(listener.ran.load(Ordering::Relaxed));
-    assert!(pig.get_entity().is_sneaking());
-    assert!(!vehicle.is_vehicle(), "boat linked an ineligible rider");
-    assert!(!pig.is_passenger());
-
-    pig.get_entity().set_sneaking(false);
-    tick();
-    assert_mounted(entity, pig.get_entity());
+    let needs_serial = |peer_writes_near_vehicle| -> Result<bool, Box<dyn std::error::Error>> {
+        let report = EntityReach::of(&vehicle, &config);
+        let checks = [
+            report.block_write_check(&vehicle),
+            BlockWriteCheck::Unconditional,
+        ];
+        let mut reaches =
+            entity_islands::resolve(vec![report], &config).ok_or("Unexpected unresolved reach")?;
+        let mut writer = TickReach::conservative(
+            &BoundingBox::new_array([128.0, 64.0, 8.0], [129.0, 65.0, 9.0]),
+            0.0,
+            vec![],
+        );
+        if peer_writes_near_vehicle {
+            writer.block_writes =
+                Some(BoundingBox::new_array([27.0, 64.0, 8.0], [28.0, 65.0, 9.0]));
+        }
+        reaches.push(writer);
+        entity_islands::prune_block_writes(&world, &mut reaches, &checks)
+            .ok_or("Unexpected contact planning budget")?;
+        let nodes = reaches
+            .into_iter()
+            .enumerate()
+            .map(|(i, reach)| (i as i32, reach))
+            .collect::<Vec<_>>();
+        Ok(entity_islands::partition(&nodes, &[], &[]).is_none())
+    };
+    assert!(!needs_serial(false)?);
+    register_listener(&server);
+    assert!(!needs_serial(false)?);
+    assert!(needs_serial(true)?);
+    vehicle
+        .get_entity()
+        .record_vehicle_movement(CENTER, shift, shift);
+    for block in blocks {
+        center.set_block_absolute_y(8, 64, 8, block.default_state.id);
+        assert!(needs_serial(false)?, "{block:?} reached the listener");
+    }
     world.level.shutdown().await;
     Ok(())
 }
@@ -2539,6 +2854,150 @@ async fn java_vehicle_speed_factor_uses_the_resolved_endpoint_before_correction(
             expected
         );
     }
+    world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lava_ignites_both_carts_but_only_destroys_the_unprotected_vehicle() -> TestResult {
+    let folder = tempfile::tempdir()?;
+    let (server, world) = vehicle_world(&folder).await?;
+    let chunk = ChunkData::empty_sync(0, 0);
+    for (z, lava) in [(8, &Block::LAVA), (11, &Block::LAVA_CAULDRON)] {
+        for x in [8, 11] {
+            chunk.set_block_absolute_y(x, 63, z, Block::STONE.default_state.id);
+            chunk.set_block_absolute_y(x, 64, z, lava.default_state.id);
+        }
+    }
+    world.level.loaded_chunks.insert(Vector2::new(0, 0), chunk);
+    let make_cart = |x, y, z, invulnerable| {
+        let entity = Entity::new(world.clone(), Vector3::new(x, y, z), &EntityType::MINECART);
+        entity.set_invulnerable(invulnerable);
+        entity.set_has_no_gravity(true);
+        let cart = Arc::new(AbstractMinecart::from_entity(entity));
+        world.spawn_entity(cart.clone());
+        cart
+    };
+    for (y, z) in [(64.01, 8.5), (64.35, 11.5)] {
+        let protected = make_cart(8.5, y, z, true);
+        let ordinary = make_cart(11.5, y, z, false);
+        assert!(!protected.get_entity().is_on_fire());
+        assert!(!ordinary.get_entity().is_removed());
+        for cart in [&protected, &ordinary] {
+            cart.get_entity()
+                .apply_vehicle_destination_block_effects(cart.as_ref());
+        }
+        assert!(!ordinary.get_entity().is_removed());
+        assert_eq!(ordinary.vehicle.damage.load(), 40.0);
+        for cart in [&protected, &ordinary] {
+            cart.get_entity()
+                .apply_vehicle_destination_block_effects(cart.as_ref());
+        }
+        assert!(
+            !protected.get_entity().is_removed(),
+            "protected cart at Z {z}"
+        );
+        assert_eq!(
+            protected.get_entity().fire_ticks.load(Ordering::Relaxed),
+            300
+        );
+        assert!(ordinary.get_entity().is_removed());
+        for _ in 0..3 {
+            protected.tick(protected.as_ref(), &server);
+            assert!(
+                !protected.get_entity().is_removed(),
+                "protected cart at Z {z}"
+            );
+            assert_eq!(
+                protected.vehicle.damage.load(),
+                0.0,
+                "protected cart at Z {z}"
+            );
+        }
+    }
+    world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn classic_minecart_takes_a_final_lava_hit_only_after_its_first_tick() -> TestResult {
+    struct VetoDestinationHits {
+        cart: Arc<AbstractMinecart>,
+        attempts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl EntityBase for VetoDestinationHits {
+        fn get_entity(&self) -> &Entity {
+            self.cart.get_entity()
+        }
+
+        fn get_living_entity(&self) -> Option<&crate::entity::living::LivingEntity> {
+            None
+        }
+
+        fn cast_any(&self) -> &dyn std::any::Any {
+            self.cart.as_ref()
+        }
+
+        fn damage_with_context(
+            &self,
+            _caller: &dyn EntityBase,
+            amount: f32,
+            damage_type: DamageType,
+            position: Option<Vector3<f64>>,
+            source: Option<&dyn EntityBase>,
+            cause: Option<&dyn EntityBase>,
+        ) -> bool {
+            assert_eq!(damage_type, DamageType::LAVA);
+            assert_eq!(amount, 4.0);
+            self.attempts.fetch_add(1, Ordering::Relaxed) >= 4
+                && self.cart.damage_with_context(
+                    self.cart.as_ref(),
+                    amount,
+                    damage_type,
+                    position,
+                    source,
+                    cause,
+                )
+        }
+    }
+
+    let folder = tempfile::tempdir()?;
+    let (server, world) = vehicle_world(&folder).await?;
+    let chunk = ChunkData::empty_sync(0, 0);
+    chunk.set_block_absolute_y(8, 63, 8, Block::STONE.default_state.id);
+    chunk.set_block_absolute_y(8, 64, 8, Block::LAVA.default_state.id);
+    world.level.loaded_chunks.insert(Vector2::new(0, 0), chunk);
+    let entity = Entity::new(
+        world.clone(),
+        CENTER.add_raw(0.0, 0.01, 0.0),
+        &EntityType::MINECART,
+    );
+    entity.set_has_no_gravity(true);
+    let cart = Arc::new(AbstractMinecart::from_entity(entity));
+    world.spawn_entity(cart.clone());
+    let caller = VetoDestinationHits {
+        cart: cart.clone(),
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let mut fresh = pumpkin_nbt::compound::NbtCompound::new();
+    cart.write_custom_nbt(&mut fresh);
+    assert_eq!(fresh.get_bool("HasTicked"), Some(true));
+    assert_eq!(cart.vehicle.damage.load(), 0.0);
+    cart.tick(&caller, &server);
+    assert_eq!(caller.attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(cart.vehicle.damage.load(), 0.0);
+    cart.tick(&caller, &server);
+    assert_eq!(caller.attempts.load(Ordering::Relaxed), 5);
+    assert_eq!(cart.vehicle.damage.load(), 40.0);
+    assert!(!cart.get_entity().is_removed());
+    let mut saved = pumpkin_nbt::compound::NbtCompound::new();
+    cart.write_custom_nbt(&mut saved);
+    assert_eq!(saved.get_bool("HasTicked"), Some(false));
+    cart.read_custom_nbt(&fresh);
+    assert!(cart.get_entity().first_tick.load(Ordering::Relaxed));
+    cart.read_custom_nbt(&pumpkin_nbt::compound::NbtCompound::new());
+    assert!(!cart.get_entity().first_tick.load(Ordering::Relaxed));
     world.level.shutdown().await;
     Ok(())
 }
@@ -3630,6 +4089,157 @@ impl EventRwHandler<PacketSentEvent> for SplashObserver {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cart_water_entry_splash_precedes_current_and_respects_teleport() -> TestResult {
+    let folder = tempfile::tempdir()?;
+    let (server, world) = vehicle_world(&folder).await?;
+    let chunk = ChunkData::empty_sync(0, 0);
+    chunk.set_block_absolute_y(8, 64, 8, Block::WATER.default_state.id);
+    // The empty eastern neighbor lets this source pull down toward the lower water.
+    chunk.set_block_absolute_y(9, 63, 8, Block::WATER.default_state.id);
+    world.level.loaded_chunks.insert(Vector2::new(0, 0), chunk);
+    let (watcher, _peer) = java_rider(&server, &world, "Notch")?;
+    watcher.get_entity().set_pos(CENTER.add_raw(4.0, 0.0, 0.0));
+    let client = watcher.client.java().ok_or("Missing Java watcher")?;
+    client.player.store(Arc::new(Some(watcher.clone())));
+
+    let start = CENTER.add_raw(0.0, 1.25, 0.0);
+    let cart = Arc::new(AbstractMinecart::from_entity(Entity::new(
+        world.clone(),
+        start,
+        &EntityType::MINECART,
+    )));
+    let entity = cart.get_entity();
+    entity.set_has_no_gravity(true);
+    let observer = SplashObserver::register(&server, cart.clone(), None);
+
+    let impact_y = -0.55 * f64::from(0.95f32);
+    let incoming = Vector3::new(0.0, impact_y, 0.0);
+    for teleport_on in [
+        None,
+        Some(SplashCallback::Splash),
+        Some(SplashCallback::Sound),
+    ] {
+        entity.set_pos(start);
+        entity.velocity.store(Vector3::default());
+        cart.tick(cart.as_ref(), &server);
+        assert!(!entity.first_tick.load(Ordering::Relaxed));
+        assert!(!entity.touching_water.load(Ordering::Relaxed));
+        assert_eq!(entity.water_height.load().to_bits(), 0.0f64.to_bits());
+        observer.teleport_on.store(teleport_on);
+        entity.velocity.store(Vector3::new(0.0, -0.55, 0.0));
+
+        cart.tick(cart.as_ref(), &server);
+
+        let events = observer.take_observations();
+        let [SplashObservation::Sound(volume), after_sound @ ..] = events.as_slice() else {
+            return Err(format!("Expected a splash sound first: {events:?}").into());
+        };
+        assert!(
+            (volume - impact_y.abs() as f32 * 0.2).abs() < 1.0e-7,
+            "splash volume {volume}"
+        );
+        if teleport_on == Some(SplashCallback::Sound) {
+            assert!(after_sound.is_empty());
+        } else {
+            assert_eq!(after_sound, [SplashObservation::Splash(incoming, false)]);
+        }
+        assert_eq!(
+            entity.touching_water.load(Ordering::Relaxed),
+            teleport_on.is_none()
+        );
+        assert_eq!(
+            entity.velocity.load(),
+            if teleport_on.is_some() {
+                SPLASH_REPLACEMENT_MOTION
+            } else {
+                incoming.add_raw(0.014, 0.0, 0.0)
+            }
+        );
+    }
+    client.player.store(Arc::new(None));
+    client.close();
+    world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_cart_dispatches_splash_on_its_first_wet_tick() -> TestResult {
+    use std::sync::atomic::AtomicUsize;
+
+    use pumpkin_nbt::compound::NbtCompound;
+
+    use crate::entity::r#type::load_entity_from_nbt;
+
+    struct SplashCount(AtomicUsize);
+
+    impl EventRwHandler<GenericGameEvent> for SplashCount {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut GenericGameEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async {
+                if event.event_key == GameEvent::Splash.name() {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        }
+    }
+
+    let folder = tempfile::tempdir()?;
+    let (server, world) = vehicle_world(&folder).await?;
+    let chunk = ChunkData::empty_sync(0, 0);
+    chunk.set_block_absolute_y(8, 64, 8, Block::WATER.default_state.id);
+    world.level.loaded_chunks.insert(Vector2::new(0, 0), chunk);
+    let observer = Arc::new(SplashCount(AtomicUsize::new(0)));
+    server
+        .plugin_manager
+        .register_blocking::<GenericGameEvent, _>(observer.clone(), EventPriority::Normal, None);
+
+    let position = CENTER.add_raw(0.0, 0.25, 0.0);
+    let original =
+        AbstractMinecart::from_entity(Entity::new(world.clone(), position, &EntityType::MINECART));
+    original.get_entity().set_has_no_gravity(true);
+    original.tick(&original, &server);
+    assert!(original.get_entity().touching_water.load(Ordering::Relaxed));
+    assert_eq!(observer.0.load(Ordering::Relaxed), 0);
+    let mut saved = NbtCompound::new();
+    original.write_nbt(&mut saved);
+    assert_eq!(saved.get_bool("HasTicked"), Some(false));
+
+    for (tag, expected) in [(Some(false), 1), (None, 1), (Some(true), 0)] {
+        let mut nbt = saved.clone();
+        match tag {
+            Some(value) => nbt.put_bool("HasTicked", value),
+            None => {
+                nbt.child_tags.remove("HasTicked");
+            }
+        }
+        let restored =
+            load_entity_from_nbt(&nbt, position, &world).ok_or("Missing saved minecart")?;
+        assert_eq!(restored.get_entity().pos.load(), position);
+        assert!(!restored.get_entity().touching_water.load(Ordering::Relaxed));
+        observer.0.store(0, Ordering::Relaxed);
+
+        restored.tick(restored.as_ref(), &server);
+        assert!(restored.get_entity().touching_water.load(Ordering::Relaxed));
+        assert_eq!(
+            observer.0.load(Ordering::Relaxed),
+            expected,
+            "HasTicked={tag:?}"
+        );
+        restored.tick(restored.as_ref(), &server);
+        assert_eq!(
+            observer.0.load(Ordering::Relaxed),
+            expected,
+            "second wet tick with HasTicked={tag:?}"
+        );
+    }
+    world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pig_water_entry_discards_contact_after_splash_teleport() -> TestResult {
     let folder = tempfile::tempdir()?;
     let (server, world) = vehicle_world(&folder).await?;
@@ -3696,131 +4306,1842 @@ async fn pig_water_entry_discards_contact_after_splash_teleport() -> TestResult 
     Ok(())
 }
 
-struct MountEffects {
-    cart: Arc<AbstractMinecart>,
-    destination: Vector3<f64>,
-    veto: AtomicBool,
-    mounts: std::sync::atomic::AtomicUsize,
-}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "The three denied clicks and the two swing outcomes share one tracked cart fixture."
+)]
+async fn java_vehicle_block_use_waits_for_world_and_teleport_eligibility() -> TestResult {
+    use pumpkin_data::{
+        data_component_impl::{InteractAnimationImpl, SwingAnimationType},
+        item::Item,
+        item_stack::ItemStack,
+        statistic::StatisticCategory,
+    };
+    use pumpkin_protocol::java::{client::play::CSwingArm, server::play::SUseItemOn};
+    use pumpkin_util::{math::position::BlockPos, permission::PermissionLvl};
+    use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
+    use std::{num::NonZeroU8, sync::atomic::AtomicUsize};
 
-impl EventRwHandler<EntityMountEvent> for MountEffects {
-    fn handle<'a>(
-        &'a self,
-        _server: &'a Arc<Server>,
-        event: &'a mut EntityMountEvent,
-    ) -> BoxFuture<'a, ()> {
-        Box::pin(async { event.cancelled = self.veto.load(Ordering::Relaxed) })
+    struct ObservePlacementSwing(AtomicUsize);
+    impl EventRwHandler<PacketSentEvent> for ObservePlacementSwing {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut PacketSentEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if event.packet_id == CSwingArm::to_id(CURRENT_MC_VERSION) {
+                    assert_eq!(event.player.gameprofile.name, "jeb_");
+                    let mut payload = event.payload.as_ref();
+                    assert!(payload.get_var_int().is_ok());
+                    for expected in [0, 2, 9] {
+                        assert_eq!(
+                            payload.get_var_int().map(|value| value.0).ok(),
+                            Some(expected)
+                        );
+                    }
+                    assert!(payload.is_empty());
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        }
     }
+
+    let folder = tempfile::tempdir()?;
+    let (server, world) = vehicle_world_with_spawn_protection(&folder, 4).await?;
+    world.level_info.rcu(|old| {
+        let mut level_info = (**old).clone();
+        level_info.spawn_x = 8;
+        level_info.spawn_z = 8;
+        level_info
+    });
+    let (placer, _placer_peer) = java_rider(&server, &world, "Notch")?;
+    let (watcher, _watcher_peer) = java_rider(&server, &world, "jeb_")?;
+    let watcher_client = watcher.client.java().ok_or("Java watcher")?;
+    watcher_client.player.store(Arc::new(Some(watcher.clone())));
+    let placement_position = Vector3::new(8.5, 65.0, 6.5);
+    placer.get_entity().set_pos(placement_position);
+    watcher.get_entity().set_pos(Vector3::new(10.0, 65.0, 6.5));
+    let chunk_pos = Vector2::new(0, 0);
+    watcher.watched_section.store(Cylindrical::new(
+        chunk_pos,
+        NonZeroU8::new(3).ok_or("watch distance")?,
+    ));
+    watcher
+        .chunk_sender
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .mark_sent_out_of_band(chunk_pos);
+    let rail = BlockPos::new(8, 65, 8);
+    let chunk = ChunkData::empty_sync(0, 0);
+    chunk.set_block_absolute_y(8, 64, 8, Block::STONE.default_state.id);
+    chunk.set_block_absolute_y(8, 65, 8, Block::RAIL.default_state.id);
+    world.level.loaded_chunks.insert(chunk_pos, chunk);
+    let tracked: Arc<dyn EntityBase> = placer.clone();
+    world.entity_tracker.add_entity(&tracked, &world);
+    let swing = Arc::new(ObservePlacementSwing(AtomicUsize::new(0)));
+    server
+        .plugin_manager
+        .register_blocking::<PacketSentEvent, _>(swing.clone(), EventPriority::Normal, None);
+    let mut cart = ItemStack::new(1, &Item::MINECART);
+    cart.set_data_component(InteractAnimationImpl {
+        animation_type: SwingAnimationType::Stab,
+        duration: 9,
+    });
+    placer.inventory().set_held_item(cart.clone());
+    placer.last_attacked_ticks.store(20, Ordering::Relaxed);
+    let client = placer.client.java().ok_or("Java placer")?;
+    let click = |sequence| {
+        client.handle_use_item_on(
+            &placer,
+            &SUseItemOn {
+                hand: 0.into(),
+                position: rail,
+                face: 1.into(),
+                cursor_pos: Vector3::new(0.5, 0.5, 0.5),
+                inside_block: false,
+                is_against_world_border: false,
+                sequence,
+            },
+            &server,
+        )
+    };
+    let assert_unspent = || {
+        assert_eq!(placer.inventory().held_item().uid, cart.uid);
+        assert_eq!(
+            placer.get_stat(StatisticCategory::Used, i32::from(Item::MINECART.id)),
+            0
+        );
+        assert_eq!(placer.last_attacked_ticks.load(Ordering::Relaxed), 20);
+        assert_eq!(swing.0.load(Ordering::Relaxed), 0);
+    };
+
+    placer.permission_lvl.store(PermissionLvl::Zero);
+    server
+        .data
+        .operator_config
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ops
+        .push(pumpkin_config::op::Op::new(
+            watcher.gameprofile.id,
+            "jeb_".into(),
+            PermissionLvl::Two,
+            false,
+        ));
+    assert!(world.is_in_spawn_protection(&placer, &rail));
+    click(1.into())?;
+    assert_unspent();
+    server
+        .data
+        .operator_config
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ops
+        .push(pumpkin_config::op::Op::new(
+            placer.gameprofile.id,
+            "Notch".into(),
+            PermissionLvl::Two,
+            false,
+        ));
+    let set_border = |diameter| {
+        let mut border = world
+            .worldborder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        border.old_diameter = diameter;
+        border.new_diameter = diameter;
+    };
+    set_border(16.0);
+    click(2.into())?;
+    assert_unspent();
+    set_border(32.0);
+    *placer
+        .awaiting_teleport
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some((5.into(), placement_position));
+    click(3.into())?;
+    assert_unspent();
+    *placer
+        .awaiting_teleport
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+    click(4.into())?;
+    assert!(placer.inventory().held_item().is_empty());
+    assert_eq!(
+        placer.get_stat(StatisticCategory::Used, i32::from(Item::MINECART.id)),
+        1
+    );
+    assert_eq!(placer.last_attacked_ticks.load(Ordering::Relaxed), 0);
+    assert_eq!(swing.0.load(Ordering::Relaxed), 2);
+    placer.tick_counter.store(1, Ordering::Relaxed);
+    placer.last_attacked_ticks.store(9, Ordering::Relaxed);
+    placer.inventory().set_held_item(cart.copy_with_count(1));
+    click(5.into())?;
+    assert!(placer.inventory().held_item().is_empty());
+    assert_eq!(placer.last_attacked_ticks.load(Ordering::Relaxed), 9);
+    assert_eq!(swing.0.load(Ordering::Relaxed), 2);
+    watcher_client.close();
+    watcher_client.player.store(Arc::new(None));
+    world.level.shutdown().await;
+    Ok(())
 }
 
-impl EventRwHandler<GenericGameEvent> for MountEffects {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "Both editions hold the same configured cart through the air and rail packet sequences."
+)]
+async fn classic_minecart_air_pass_does_not_spend_the_following_rail_use() -> TestResult {
+    use pumpkin_data::{
+        data_component_impl::UseCooldownImpl, item::Item, item_stack::ItemStack,
+        statistic::StatisticCategory,
+    };
+    use pumpkin_protocol::{
+        bedrock::server::inventory_transaction::TransactionData,
+        java::server::play::{SUseItem, SUseItemOn},
+    };
+    use pumpkin_util::math::position::BlockPos;
+
+    use crate::plugin::api::events::player::player_interact_event::{
+        InteractAction, PlayerInteractEvent,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    use super::boat_vehicle_tests::bedrock_use_item_transaction;
+
+    struct ObserveCartAirUse(AtomicUsize);
+    impl EventRwHandler<PlayerInteractEvent> for ObserveCartAirUse {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut PlayerInteractEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if event.action == InteractAction::RightClickAir {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        }
+    }
+
+    let folder = tempfile::tempdir()?;
+    let (server, world) = vehicle_world(&folder).await?;
+    let (java, _peer) = java_rider(&server, &world, "Notch")?;
+    let (bedrock, _packets) = bedrock_rider(&server, &world, "jeb_").await?;
+    let events = Arc::new(ObserveCartAirUse(AtomicUsize::new(0)));
+    server
+        .plugin_manager
+        .register_blocking::<PlayerInteractEvent, _>(events.clone(), EventPriority::Normal, None);
+    let java_client = java.client.java().ok_or("Java player")?;
+    let bedrock_client = bedrock.client.bedrock().ok_or("Bedrock player")?;
+    let chunk = ChunkData::empty_sync(0, 0);
+    for x in [8, 11] {
+        chunk.set_block_absolute_y(x, 64, 8, Block::STONE.default_state.id);
+        chunk.set_block_absolute_y(x, 65, 8, Block::RAIL.default_state.id);
+    }
+    world.level.loaded_chunks.insert(Vector2::new(0, 0), chunk);
+    for (player, pos) in [(&java, 8.5), (&bedrock, 11.5)] {
+        player.get_entity().set_pos(Vector3::new(pos, 65.0, 6.5));
+    }
+    let mut cart = ItemStack::new(1, &Item::MINECART);
+    let group = "minecraft:minecart";
+    cart.set_data_component(UseCooldownImpl {
+        seconds: 1.0,
+        cooldown_group: Some(group.to_owned()),
+    });
+    java.inventory().set_held_item(cart.clone());
+    let bedrock_cart = cart.copy_with_count(1);
+    bedrock.inventory().set_held_item(bedrock_cart.clone());
+
+    java_client.handle_use_item(
+        &java,
+        &SUseItem {
+            hand: 0.into(),
+            sequence: 1.into(),
+            yaw: 0.0,
+            pitch: 0.0,
+        },
+        &server,
+    );
+    bedrock_client
+        .handle_inventory_action(&bedrock, bedrock_use_item_transaction(0, &bedrock_cart, 1));
+    assert_eq!(events.0.load(Ordering::Relaxed), 2);
+    for player in [&java, &bedrock] {
+        assert_eq!(
+            player.get_stat(StatisticCategory::Used, i32::from(Item::MINECART.id)),
+            0
+        );
+        assert!(!player.is_on_cooldown(group));
+        assert_eq!(player.inventory().held_item().get_item(), &Item::MINECART);
+    }
+    java_client.handle_use_item_on(
+        &java,
+        &SUseItemOn {
+            hand: 0.into(),
+            position: BlockPos::new(8, 65, 8),
+            face: 1.into(),
+            cursor_pos: Vector3::new(0.5, 0.5, 0.5),
+            inside_block: false,
+            is_against_world_border: false,
+            sequence: 2.into(),
+        },
+        &server,
+    )?;
+    let mut packet = bedrock_use_item_transaction(0, &bedrock_cart, 0);
+    let TransactionData::UseItem(data) = &mut packet.transaction_data else {
+        return Err("expected Bedrock block use".into());
+    };
+    data.block_position = BlockPos::new(11, 65, 8);
+    bedrock_client.handle_inventory_action(&bedrock, packet);
+    for player in [&java, &bedrock] {
+        assert_eq!(
+            player.get_stat(StatisticCategory::Used, i32::from(Item::MINECART.id)),
+            1
+        );
+        assert!(player.is_on_cooldown(group));
+        assert!(player.inventory().held_item().is_empty());
+    }
+    bedrock_client.clear_player();
+    bedrock_client.close().await;
+    world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bedrock_offhand_block_placement_with_a_cart_revalidates_before_writing() -> TestResult {
+    use crate::plugin::block::block_place::BlockPlaceEvent;
+    use pumpkin_data::{item::Item, item_stack::ItemStack};
+    use pumpkin_protocol::bedrock::server::inventory_transaction::{HandSlot, TransactionData};
+    use pumpkin_util::{GameMode, math::position::BlockPos};
+
+    struct ChangeMode(AtomicBool);
+    impl EventRwHandler<BlockPlaceEvent> for ChangeMode {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut BlockPlaceEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if self.0.swap(false, Ordering::Relaxed) {
+                    event.player.gamemode.store(GameMode::Spectator);
+                }
+            })
+        }
+    }
+
+    let folder = tempfile::tempdir()?;
+    let (server, world) = vehicle_world(&folder).await?;
+    let (player, _packets) = bedrock_rider(&server, &world, "Notch").await?;
+    player.get_entity().set_pos(Vector3::new(8.5, 64.0, 6.5));
+    let chunk = ChunkData::empty_sync(0, 0);
+    chunk.set_block_absolute_y(8, 63, 8, Block::STONE.default_state.id);
+    world.level.loaded_chunks.insert(Vector2::new(0, 0), chunk);
+    let listener = Arc::new(ChangeMode(AtomicBool::new(true)));
+    server
+        .plugin_manager
+        .register_blocking::<BlockPlaceEvent, _>(listener.clone(), EventPriority::Normal, None);
+    let offhand = ItemStack::new(2, &Item::DIRT);
+    player
+        .inventory()
+        .set_held_item(ItemStack::new(1, &Item::MINECART));
+    player
+        .inventory()
+        .set_stack_in_hand(pumpkin_util::Hand::Left, offhand.clone());
+
+    for (expected_block, expected_count) in [(&Block::AIR, 2), (&Block::DIRT, 1)] {
+        let mut packet = super::boat_vehicle_tests::bedrock_use_item_transaction(40, &offhand, 0);
+        let TransactionData::UseItem(data) = &mut packet.transaction_data else {
+            return Err("Missing block transaction".into());
+        };
+        data.hand = HandSlot::Offhand;
+        let (finished, done) = tokio::sync::oneshot::channel();
+        let actor = player.clone();
+        let thread = std::thread::spawn(move || {
+            if let Some(client) = actor.client.bedrock() {
+                client.handle_inventory_action(&actor, packet);
+            }
+            let _ = finished.send(());
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), done).await??;
+        thread
+            .join()
+            .map_err(|_| "Bedrock placement worker panicked")?;
+        assert_eq!(world.get_block(&BlockPos::new(8, 64, 8)), expected_block);
+        assert_eq!(
+            player.inventory().off_hand_item().item_count,
+            expected_count
+        );
+        if expected_count == 2 {
+            assert!(!listener.0.load(Ordering::Relaxed));
+            assert_eq!(player.gamemode.load(), GameMode::Spectator);
+            player.gamemode.store(GameMode::Survival);
+        }
+    }
+    let client = player.client.bedrock().ok_or("Missing Bedrock client")?;
+    client.clear_player();
+    client.close().await;
+    world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "One tracked player exercises invalid hits, punch timing, pot feedback and legacy prediction."
+)]
+async fn java_vehicle_block_hit_and_swing_feedback_follow_the_origin_protocol() -> TestResult {
+    use crate::{
+        block::entities::decorated_pot::DecoratedPotBlockEntity,
+        plugin::api::events::player::player_interact_event::{InteractAction, PlayerInteractEvent},
+    };
+    use pumpkin_data::{
+        data_component_impl::{InteractAnimationImpl, SwingAnimationImpl, SwingAnimationType},
+        item::Item,
+        item_stack::ItemStack,
+        statistic::StatisticCategory,
+    };
+    use pumpkin_protocol::java::{
+        client::play::CSwingArm,
+        server::play::{SSwingArm, SUseItemOn},
+    };
+    use pumpkin_util::{math::position::BlockPos, version::JavaMinecraftVersion};
+    use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
+    use std::{num::NonZeroU8, sync::atomic::AtomicUsize};
+
+    #[derive(Default)]
+    struct UseFeedback {
+        swings: Mutex<Vec<(i32, i32, i32)>>,
+        block_interactions: AtomicUsize,
+    }
+    impl EventRwHandler<PacketSentEvent> for UseFeedback {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut PacketSentEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if event.packet_id == CSwingArm::to_id(CURRENT_MC_VERSION) {
+                    assert_eq!(event.player.gameprofile.name, "jeb_");
+                    let mut payload = event.payload.as_ref();
+                    assert!(payload.get_var_int().is_ok());
+                    if let (Ok(hand), Ok(animation), Ok(duration)) = (
+                        payload.get_var_int(),
+                        payload.get_var_int(),
+                        payload.get_var_int(),
+                    ) {
+                        self.swings
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push((hand.0, animation.0, duration.0));
+                    }
+                    assert!(payload.is_empty());
+                }
+            })
+        }
+    }
+    impl EventRwHandler<PlayerInteractEvent> for UseFeedback {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut PlayerInteractEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if event.action == InteractAction::RightClickBlock {
+                    self.block_interactions.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        }
+    }
+
+    let folder = tempfile::tempdir()?;
+    let (server, world) = vehicle_world(&folder).await?;
+    let (placer, _placer_peer) = java_rider(&server, &world, "Notch")?;
+    let (watcher, _watcher_peer) = java_rider(&server, &world, "jeb_")?;
+    let client = placer.client.java().ok_or("Java placer")?;
+    let watcher_client = watcher.client.java().ok_or("Java watcher")?;
+    client.player.store(Arc::new(Some(placer.clone())));
+    watcher_client.player.store(Arc::new(Some(watcher.clone())));
+    placer.get_entity().set_pos(Vector3::new(8.5, 65.0, 6.5));
+    watcher.get_entity().set_pos(Vector3::new(10.0, 65.0, 6.5));
+    let chunk_pos = Vector2::new(0, 0);
+    watcher.watched_section.store(Cylindrical::new(
+        chunk_pos,
+        NonZeroU8::new(3).ok_or("watch distance")?,
+    ));
+    watcher
+        .chunk_sender
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .mark_sent_out_of_band(chunk_pos);
+    let rail = BlockPos::new(8, 65, 8);
+    let pot_pos = BlockPos::new(9, 65, 8);
+    let chunk = ChunkData::empty_sync(0, 0);
+    chunk.set_block_absolute_y(8, 64, 8, Block::STONE.default_state.id);
+    chunk.set_block_absolute_y(8, 65, 8, Block::RAIL.default_state.id);
+    chunk.set_block_absolute_y(9, 65, 8, Block::DECORATED_POT.default_state.id);
+    world.level.loaded_chunks.insert(chunk_pos, chunk);
+    let pot = Arc::new(DecoratedPotBlockEntity::new(pot_pos));
+    world.add_block_entity(pot.clone());
+    let tracked: Arc<dyn EntityBase> = placer.clone();
+    world.entity_tracker.add_entity(&tracked, &world);
+
+    let feedback = Arc::new(UseFeedback::default());
+    server
+        .plugin_manager
+        .register_blocking::<PacketSentEvent, _>(feedback.clone(), EventPriority::Normal, None);
+    server
+        .plugin_manager
+        .register_blocking::<PlayerInteractEvent, _>(feedback.clone(), EventPriority::Normal, None);
+    let take_swings = || {
+        std::mem::take(
+            &mut *feedback
+                .swings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    };
+    let click = |sequence, position, cursor_pos| {
+        client.handle_use_item_on(
+            &placer,
+            &SUseItemOn {
+                hand: 0.into(),
+                position,
+                face: 1.into(),
+                cursor_pos,
+                inside_block: false,
+                is_against_world_border: false,
+                sequence: pumpkin_protocol::VarInt(sequence),
+            },
+            &server,
+        )
+    };
+    let mut cart = ItemStack::new(1, &Item::MINECART);
+    cart.set_data_component(SwingAnimationImpl {
+        animation_type: SwingAnimationType::Whack,
+        duration: 7,
+    });
+    placer.inventory().set_held_item(cart.clone());
+    click(1, rail, Vector3::new(0.5, 2.0, 0.5))?;
+    assert_eq!(feedback.block_interactions.load(Ordering::Relaxed), 0);
+    assert_eq!(placer.inventory().held_item().uid, cart.uid);
+    assert_eq!(
+        placer.get_stat(StatisticCategory::Used, i32::from(Item::MINECART.id)),
+        0
+    );
+
+    let swing = SSwingArm { hand: 0.into() };
+    client.handle_swing_arm(&server, &placer, &swing);
+    assert_eq!(take_swings(), [(0, 1, 7)]);
+    placer.tick_counter.store(1, Ordering::Relaxed);
+    placer.last_attacked_ticks.store(1, Ordering::Relaxed);
+    let center = Vector3::new(0.5, 0.5, 0.5);
+    click(2, rail, center)?;
+    assert!(placer.inventory().held_item().is_empty());
+    assert_eq!(placer.last_attacked_ticks.load(Ordering::Relaxed), 1);
+    assert!(take_swings().is_empty());
+
+    placer.tick_counter.store(20, Ordering::Relaxed);
+    placer.last_attacked_ticks.store(20, Ordering::Relaxed);
+    let mut boat = ItemStack::new(1, &Item::OAK_BOAT);
+    boat.set_data_component(InteractAnimationImpl {
+        animation_type: SwingAnimationType::Stab,
+        duration: 9,
+    });
+    placer.inventory().set_held_item(boat);
+    click(3, pot_pos, center)?;
+    assert!(
+        pot.get_item()
+            .is_some_and(|stack| stack.item == &Item::OAK_BOAT)
+    );
+    assert!(placer.inventory().held_item().is_empty());
+    assert_eq!(take_swings(), [(0, 2, 9), (0, 2, 9)]);
+    assert_eq!(placer.last_attacked_ticks.load(Ordering::Relaxed), 0);
+
+    client.version.store(JavaMinecraftVersion::V_1_21_11);
+    placer.tick_counter.store(40, Ordering::Relaxed);
+    placer.last_attacked_ticks.store(20, Ordering::Relaxed);
+    placer.inventory().set_held_item(cart.copy_with_count(1));
+    click(4, rail, center)?;
+    assert!(placer.inventory().held_item().is_empty());
+    assert!(take_swings().is_empty());
+    assert_eq!(placer.last_attacked_ticks.load(Ordering::Relaxed), 20);
+    client.handle_swing_arm(&server, &placer, &swing);
+    assert_eq!(take_swings(), [(0, 1, 6)]);
+
+    for client in [client, watcher_client] {
+        client.close();
+        client.player.store(Arc::new(None));
+    }
+    world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "The same connection checks vehicle completion, denial feedback, and callback revalidation."
+)]
+async fn java_vehicle_block_corrections_keep_their_origin_after_callbacks() -> TestResult {
+    use crate::plugin::api::events::player::player_interact_event::PlayerInteractEvent;
+    use pumpkin_data::{item::Item, item_stack::ItemStack, translation};
+    use pumpkin_protocol::{
+        java::{
+            client::play::{CBlockUpdate, CKeepAlive, CSystemChatMessage},
+            packet_decoder::TCPNetworkDecoder,
+            server::play::SUseItemOn,
+        },
+        ser::NetworkReadSliceExt,
+    };
+    use pumpkin_util::{
+        PermissionLvl,
+        math::position::BlockPos,
+        text::{TextComponent, color::NamedColor},
+        version::JavaMinecraftVersion,
+    };
+
+    // Official Java 1.20.1 clientbound play packet IDs used by the translation observer.
+    const OLD_BLOCK_UPDATE: i32 = 10;
+    const OLD_KEEP_ALIVE: i32 = 35;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Interaction {
+        Success,
+        ItemFailure,
+        Veto,
+        SpawnProtected,
+        TransferDuringInteract,
+        TransferDuringVeto,
+        TransferDuringLegacyCorrection,
+        StateChangeDuringCorrection,
+    }
+
+    struct ReplaceCorrectionOrigin {
+        rail: BlockPos,
+        destination: Arc<World>,
+        origin_chunk: Arc<ChunkData>,
+        interaction: AtomicCell<Interaction>,
+        changed: AtomicBool,
+    }
+    impl EventRwHandler<PlayerInteractEvent> for ReplaceCorrectionOrigin {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut PlayerInteractEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if event.clicked_pos != Some(self.rail) {
+                    return;
+                }
+                let interaction = self.interaction.load();
+                if matches!(
+                    interaction,
+                    Interaction::TransferDuringInteract | Interaction::TransferDuringVeto
+                ) {
+                    event
+                        .player
+                        .get_entity()
+                        .set_world(self.destination.clone());
+                }
+                if matches!(
+                    interaction,
+                    Interaction::Veto
+                        | Interaction::TransferDuringVeto
+                        | Interaction::TransferDuringLegacyCorrection
+                        | Interaction::StateChangeDuringCorrection
+                ) {
+                    event.cancelled = true;
+                }
+            })
+        }
+    }
+    impl EventRwHandler<PacketSentEvent> for ReplaceCorrectionOrigin {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut PacketSentEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if event.packet_id != CBlockUpdate::to_id(CURRENT_MC_VERSION)
+                    || !event
+                        .payload
+                        .as_ref()
+                        .get_block_pos(&CURRENT_MC_VERSION)
+                        .is_ok_and(|pos| pos == self.rail)
+                {
+                    return;
+                }
+                match self.interaction.load() {
+                    Interaction::TransferDuringLegacyCorrection => {
+                        event.cancelled = true;
+                        event
+                            .extra_packets
+                            .push((OLD_BLOCK_UPDATE, event.payload.clone()));
+                        event
+                            .extra_packets
+                            .push((OLD_KEEP_ALIVE, 904i64.to_be_bytes().to_vec().into()));
+                        event
+                            .player
+                            .get_entity()
+                            .set_world(self.destination.clone());
+                    }
+                    Interaction::StateChangeDuringCorrection
+                        if !self.changed.swap(true, Ordering::Relaxed) =>
+                    {
+                        self.origin_chunk.set_block_absolute_y(
+                            8,
+                            65,
+                            8,
+                            Block::GOLD_BLOCK.default_state.id,
+                        );
+                    }
+                    _ => {}
+                }
+            })
+        }
+    }
+
+    let folder = tempfile::tempdir()?;
+    let (server, world) = vehicle_world_with_spawn_protection(&folder, 4).await?;
+    world.level_info.rcu(|old| {
+        let mut level_info = (**old).clone();
+        level_info.spawn_x = 8;
+        level_info.spawn_z = 8;
+        level_info
+    });
+    let destination =
+        server.create_world("feedback-replacement".to_owned(), world.dimension.clone());
+    let rail = BlockPos::new(8, 65, 8);
+    let above = BlockPos::new(8, 66, 8);
+    let origin_chunk = ChunkData::empty_sync(0, 0);
+    origin_chunk.set_block_absolute_y(8, 64, 8, Block::STONE.default_state.id);
+    world
+        .level
+        .loaded_chunks
+        .insert(Vector2::new(0, 0), origin_chunk.clone());
+    let destination_chunk = ChunkData::empty_sync(0, 0);
+    destination_chunk.set_block_absolute_y(8, 65, 8, Block::STONE.default_state.id);
+    destination
+        .level
+        .loaded_chunks
+        .insert(Vector2::new(0, 0), destination_chunk);
+
+    let (player, peer) = java_rider(&server, &world, "Notch")?;
+    player.get_entity().set_pos(Vector3::new(8.5, 65.0, 6.5));
+    let client = player.client.java().ok_or("Java player")?;
+    client.player.store(Arc::new(Some(player.clone())));
+    player.permission_lvl.store(PermissionLvl::Zero);
+    let listener = Arc::new(ReplaceCorrectionOrigin {
+        rail,
+        destination: destination.clone(),
+        origin_chunk: origin_chunk.clone(),
+        interaction: AtomicCell::new(Interaction::Success),
+        changed: AtomicBool::new(false),
+    });
+    server
+        .plugin_manager
+        .register_blocking::<PlayerInteractEvent, _>(listener.clone(), EventPriority::Normal, None);
+    server
+        .plugin_manager
+        .register_blocking::<PacketSentEvent, _>(listener.clone(), EventPriority::Normal, None);
+    let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(peer));
+    for (sequence, interaction) in [
+        (1, Interaction::Success),
+        (2, Interaction::ItemFailure),
+        (3, Interaction::Veto),
+        (4, Interaction::TransferDuringInteract),
+        (5, Interaction::TransferDuringVeto),
+        (6, Interaction::TransferDuringLegacyCorrection),
+        (7, Interaction::StateChangeDuringCorrection),
+        (8, Interaction::SpawnProtected),
+    ] {
+        player.get_entity().set_world(world.clone());
+        let cart = ItemStack::new(1, &Item::MINECART);
+        player.inventory().set_held_item(cart.clone());
+        let old_connection = interaction == Interaction::TransferDuringLegacyCorrection;
+        client.version.store(if old_connection {
+            JavaMinecraftVersion::V_1_20
+        } else {
+            CURRENT_MC_VERSION
+        });
+        let initial_state = if interaction == Interaction::ItemFailure {
+            Block::STONE.default_state.id
+        } else {
+            Block::RAIL.default_state.id
+        };
+        origin_chunk.set_block_absolute_y(8, 65, 8, initial_state);
+        let protected = interaction == Interaction::SpawnProtected;
+        if protected {
+            server
+                .data
+                .operator_config
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ops
+                .push(pumpkin_config::op::Op::new(
+                    uuid::Uuid::nil(),
+                    "jeb_".into(),
+                    PermissionLvl::Two,
+                    false,
+                ));
+        }
+        listener.interaction.store(interaction);
+        client.handle_use_item_on(
+            &player,
+            &SUseItemOn {
+                hand: 0.into(),
+                position: rail,
+                face: 1.into(),
+                cursor_pos: Vector3::new(0.5, 0.5, 0.5),
+                inside_block: false,
+                is_against_world_border: false,
+                sequence: pumpkin_protocol::VarInt(sequence),
+            },
+            &server,
+        )?;
+        if interaction == Interaction::Success {
+            assert!(player.inventory().get_slot(0).is_empty());
+        } else {
+            assert_eq!(player.inventory().get_slot(0).uid, cart.uid);
+        }
+        let transferred = matches!(
+            interaction,
+            Interaction::TransferDuringInteract
+                | Interaction::TransferDuringVeto
+                | Interaction::TransferDuringLegacyCorrection
+        );
+        let expected_world = if transferred { &destination } else { &world };
+        assert!(Arc::ptr_eq(expected_world, &player.world()));
+        assert!(client.try_send_packet(&CKeepAlive::new(i64::from(sequence))));
+        let (updates, overlays, old_keep_alives) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut overlays = Vec::new();
+                let mut updates = Vec::new();
+                let mut old_keep_alives = Vec::new();
+                loop {
+                    let packet = decoder.get_raw_packet().await?;
+                    let mut payload = packet.payload.as_ref();
+                    if packet.id == CKeepAlive::to_id(CURRENT_MC_VERSION) {
+                        assert_eq!(payload.get_i64_be()?, i64::from(sequence));
+                        return Ok::<_, Box<dyn std::error::Error>>((
+                            updates,
+                            overlays,
+                            old_keep_alives,
+                        ));
+                    }
+                    if packet.id == CBlockUpdate::to_id(CURRENT_MC_VERSION)
+                        || (old_connection && packet.id == OLD_BLOCK_UPDATE)
+                    {
+                        updates.push((
+                            payload.get_block_pos(&CURRENT_MC_VERSION)?,
+                            payload.get_var_int()?.0,
+                        ));
+                    } else if packet.id == CSystemChatMessage::to_id(CURRENT_MC_VERSION) {
+                        overlays.push((
+                            payload.get_component(&CURRENT_MC_VERSION)?,
+                            payload.get_bool()?,
+                        ));
+                    } else if old_connection && packet.id == OLD_KEEP_ALIVE {
+                        old_keep_alives.push(payload.get_i64_be()?);
+                    }
+                }
+            })
+            .await??;
+        if transferred {
+            assert!(updates.is_empty());
+        } else {
+            let final_state = if interaction == Interaction::StateChangeDuringCorrection {
+                Block::GOLD_BLOCK.default_state.id
+            } else {
+                initial_state
+            };
+            assert_eq!(
+                updates,
+                [
+                    (rail, i32::from(final_state.as_u16())),
+                    (above, i32::from(Block::AIR.default_state.id.as_u16())),
+                ],
+            );
+        }
+        if protected {
+            assert_eq!(
+                overlays,
+                [(
+                    TextComponent::translate(
+                        translation::java::BUILD_SPAWN_PROTECTION,
+                        [TextComponent::text("8, 65, 8")],
+                    )
+                    .color_named(NamedColor::Red),
+                    true,
+                )],
+            );
+        } else {
+            assert!(overlays.is_empty());
+        }
+        if old_connection {
+            assert_eq!(old_keep_alives, [904]);
+        } else {
+            assert!(old_keep_alives.is_empty());
+        }
+    }
+
+    client.close();
+    client.player.store(Arc::new(None));
+    destination.level.shutdown().await;
+    world.level.shutdown().await;
+    Ok(())
+}
+
+struct RemoveRailAfterPlacement(BlockPos);
+
+impl EventRwHandler<PlayerStatisticIncrementEvent> for RemoveRailAfterPlacement {
     fn handle<'a>(
         &'a self,
-        _server: &'a Arc<Server>,
-        event: &'a mut GenericGameEvent,
+        _: &'a Arc<Server>,
+        event: &'a mut PlayerStatisticIncrementEvent,
     ) -> BoxFuture<'a, ()> {
-        Box::pin(async {
-            if event.event_key == GameEvent::EntityMount.name() {
-                let cart = self.cart.get_entity();
-                assert_eq!(event.position, cart.pos.load());
-                self.mounts.fetch_add(1, Ordering::Relaxed);
-                self.cart
-                    .teleport(self.destination, None, None, cart.world.load_full());
-            }
+        Box::pin(async move {
+            event.player.world().set_block_state(
+                &self.0,
+                Block::AIR.default_state.id,
+                pumpkin_world::world::BlockFlags::NOTIFY_LISTENERS,
+            );
         })
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fast_minecart_pickup_runs_mount_effects_only_on_success() -> TestResult {
-    use crate::entity::{decoration::leash_knot::LeashKnotEntity, item::ItemEntity};
-    use pumpkin_data::{entity::EntityPose, item::Item};
+async fn java_minecart_advancement_matches_the_clicked_rail_state() -> TestResult {
+    use crate::entity::player::advancement::{
+        ActiveCriterionListener, AdvancementProgress,
+        predicate::{CriterionConditions, ItemUsedOnBlockPredicate, TagOrIdMatcher},
+    };
+    use pumpkin_data::{Advancement, Property, item::Item, item_stack::ItemStack};
+    use pumpkin_protocol::java::server::play::SUseItemOn;
 
-    let directory = tempfile::tempdir()?;
-    let (server, world) = vehicle_world(&directory).await?;
-    let chunk = Vector2::new(0, 0);
+    let folder = tempfile::tempdir()?;
+    let (server, world) = vehicle_world(&folder).await?;
+    let (player, _peer) = java_rider(&server, &world, "Notch")?;
+    let client = player.client.java().ok_or("Java player")?;
+    player.get_entity().set_pos(Vector3::new(8.5, 65.0, 6.5));
+    let rail = BlockPos::new(8, 65, 8);
+    let chunk = ChunkData::empty_sync(0, 0);
+    chunk.set_block_absolute_y(8, 64, 8, Block::STONE.default_state.id);
     world
         .level
         .loaded_chunks
-        .insert(chunk, ChunkData::empty_sync(0, 0));
-    *world
-        .active_chunks
-        .write()
-        .unwrap_or_else(PoisonError::into_inner) = Arc::new(std::iter::once(chunk).collect());
-    let cart = Arc::new(AbstractMinecart::from_entity(Entity::new(
-        world.clone(),
-        CENTER,
-        &EntityType::MINECART,
-    )));
-    let pig = PigEntity::new(Entity::new(
-        world.clone(),
-        CENTER.add_raw(0.25, 0.0, 0.0),
-        &EntityType::PIG,
-    ));
-    let holder: Arc<dyn EntityBase> = Arc::new(LeashKnotEntity::new(Entity::new(
-        world.clone(),
-        CENTER.add_raw(4.0, 0.0, 0.0),
-        &EntityType::LEASH_KNOT,
-    )));
-    world.spawn_entity(cart.clone());
-    world.spawn_entity(pig.clone());
-    world.spawn_entity(holder.clone());
-    let passenger = pig.get_entity();
-    passenger.set_pose(EntityPose::Crouching);
-    passenger.attach_leash(&holder);
-    let destination = CENTER.add_raw(2.0, 0.0, 0.0);
-    let effects = Arc::new(MountEffects {
-        cart: cart.clone(),
-        destination,
-        veto: AtomicBool::new(true),
-        mounts: std::sync::atomic::AtomicUsize::new(0),
+        .insert(Vector2::new(0, 0), chunk.clone());
+
+    let advancement = Advancement::HUSBANDRY_RIDE_A_BOAT_WITH_A_GOAT;
+    let matcher = |pattern: &str| TagOrIdMatcher {
+        patterns: vec![pattern.into()],
+    };
+    let predicate = ItemUsedOnBlockPredicate {
+        blocks: Some(matcher("minecraft:powered_rail")),
+        items: Some(matcher("minecraft:minecart")),
+        state_key: Some("powered".into()),
+        state_value: Some("true".into()),
+        ..ItemUsedOnBlockPredicate::default()
+    };
+    {
+        let mut advancements = player
+            .advancements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        advancements.set_player(&player);
+        advancements.active_listeners.insert(
+            "minecraft:item_used_on_block",
+            vec![ActiveCriterionListener {
+                advancement,
+                criterion: advancement.criteria[0],
+                conditions: Arc::new(CriterionConditions::ItemUsedOnBlock(predicate)),
+            }],
+        )
+    };
+    for (sequence, powered) in [(1, false), (2, true)] {
+        let state = Block::POWERED_RAIL
+            .with_property(
+                Block::POWERED_RAIL.default_state.id,
+                Property::Powered(powered),
+            )
+            .ok_or("Powered rail property")?;
+        chunk.set_block_absolute_y(8, 65, 8, state);
+        if powered {
+            server
+                .plugin_manager
+                .register_blocking::<PlayerStatisticIncrementEvent, _>(
+                    Arc::new(RemoveRailAfterPlacement(rail)),
+                    EventPriority::Normal,
+                    None,
+                );
+        }
+        player
+            .inventory()
+            .set_held_item(ItemStack::new(1, &Item::MINECART));
+        client.handle_use_item_on(
+            &player,
+            &SUseItemOn {
+                hand: 0.into(),
+                position: rail,
+                face: 1.into(),
+                cursor_pos: Vector3::new(0.5, 0.5, 0.5),
+                inside_block: false,
+                is_against_world_border: false,
+                sequence: pumpkin_protocol::VarInt(sequence),
+            },
+            &server,
+        )?;
+        assert!(player.inventory().held_item().is_empty());
+        if powered {
+            assert_eq!(world.get_block(&rail), &Block::AIR);
+        }
+        let advancements = player
+            .advancements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            advancements
+                .progress
+                .map
+                .get(advancement)
+                .is_some_and(AdvancementProgress::is_done),
+            powered,
+        );
+    }
+    client.close();
+    world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "One equipment fixture compares veto, component eligibility and the authoritative swap."
+)]
+async fn bedrock_equippable_minecart_waits_for_veto_and_commits_one_item() -> TestResult {
+    use crate::plugin::api::events::player::player_interact_event::{
+        InteractAction, PlayerInteractEvent,
+    };
+    use pumpkin_data::{
+        data_component_impl::{
+            EquipmentSlot, EquippableImpl, IDSet, MaxStackSizeImpl, UseCooldownImpl,
+        },
+        item::Item,
+        item_stack::ItemStack,
+        statistic::StatisticCategory,
+    };
+    use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
+    use pumpkin_protocol::bedrock::{
+        network_item::NetworkItemDescriptor, server::inventory_transaction::InventoryAction,
+    };
+
+    struct VetoCartEquip(AtomicBool);
+    impl EventRwHandler<PlayerInteractEvent> for VetoCartEquip {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut PlayerInteractEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if event.action == InteractAction::RightClickAir {
+                    event.cancelled = self.0.load(Ordering::Relaxed);
+                }
+            })
+        }
+    }
+
+    let folder = tempfile::tempdir()?;
+    let (server, world) = vehicle_world(&folder).await?;
+    let (player, _packets) = bedrock_rider(&server, &world, "jeb_").await?;
+    let client = player.client.bedrock().ok_or("Bedrock player")?;
+    let inventory = player.inventory();
+    let equipment_slot = inventory
+        .equipment_slot_index(&EquipmentSlot::HEAD)
+        .ok_or("head slot")?;
+    let untouched = ItemStack::new(1, &Item::STONE);
+    inventory.set_slot(1, untouched.clone());
+    let group = "exercise:cart_equip";
+    let mut cart = ItemStack::new(2, &Item::MINECART);
+    cart.set_data_component(MaxStackSizeImpl { size: 2 });
+    cart.set_data_component(UseCooldownImpl {
+        seconds: 1.0,
+        cooldown_group: Some(group.to_owned()),
+    });
+    let mut data = NbtCompound::new();
+    data.put_string("slot", "head".to_owned());
+    let equippable = EquippableImpl::read_data(&NbtTag::Compound(data)).ok_or("equippable cart")?;
+    let veto = Arc::new(VetoCartEquip(AtomicBool::new(true)));
+    server
+        .plugin_manager
+        .register_blocking::<PlayerInteractEvent, _>(veto.clone(), EventPriority::Normal, None);
+
+    let send = |stack: &ItemStack| {
+        inventory.set_held_item(stack.clone());
+        let mut packet = super::boat_vehicle_tests::bedrock_use_item_transaction(0, stack, 1);
+        packet.actions.push(InventoryAction {
+            source_type: 0,
+            window_id: Some(0),
+            source_flags: None,
+            inventory_slot: 1,
+            old_item: NetworkItemDescriptor::from(&untouched),
+            new_item: NetworkItemDescriptor::from(ItemStack::EMPTY),
+        });
+        client.handle_inventory_action(&player, packet);
+    };
+    let uses = || player.get_stat(StatisticCategory::Used, i32::from(Item::MINECART.id));
+    let assert_unchanged = || {
+        assert_eq!(inventory.held_item().item_count, 2);
+        assert_eq!(inventory.get_slot(1).uid, untouched.uid);
+        assert!(inventory.get_slot(equipment_slot).is_empty());
+        assert_eq!(uses(), 0);
+        assert!(!player.is_on_cooldown(group));
+    };
+
+    cart.set_data_component(equippable.clone());
+    send(&cart);
+    assert_unchanged();
+    veto.0.store(false, Ordering::Relaxed);
+    cart.set_data_component(EquippableImpl {
+        swappable: false,
+        ..equippable.clone()
+    });
+    send(&cart);
+    assert_unchanged();
+    cart.set_data_component(EquippableImpl {
+        allowed_entities: Some(IDSet::IDs(std::borrow::Cow::Owned(vec![&EntityType::PIG]))),
+        ..equippable.clone()
+    });
+    send(&cart);
+    assert_unchanged();
+
+    cart.set_data_component(equippable);
+    send(&cart);
+    assert_eq!(inventory.held_item().item_count, 1);
+    assert_eq!(inventory.get_slot(1).uid, untouched.uid);
+    let equipped = inventory.get_slot(equipment_slot);
+    assert_eq!(equipped.get_item(), &Item::MINECART);
+    assert_eq!(equipped.item_count, 1);
+    assert_eq!(uses(), 1);
+    assert!(player.is_on_cooldown(group));
+    client.clear_player();
+    client.close().await;
+    world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "The edition packet paths share consumption, cooldown, sounds and active hand ownership."
+)]
+async fn configured_minecart_air_use_completes_consumption_and_dispatches_kinetic_use() -> TestResult
+{
+    use pumpkin_data::{
+        data_component::DataComponent,
+        data_component_impl::{
+            ConsumableImpl, ConsumeAnimation, ConsumeEffect, IdOr, KineticWeaponImpl,
+            PotionContentsImpl, UseCooldownImpl, UseRemainderImpl,
+        },
+        effect::StatusEffect,
+        entity::EntityStatus,
+        item::Item,
+        item_stack::ItemStack,
+        potion::Potion,
+        statistic::StatisticCategory,
+    };
+    use pumpkin_protocol::{
+        bedrock::client::CPlaySound,
+        java::{
+            client::play::CEntityStatus,
+            server::play::{SSetHeldItem, SUseItem},
+        },
+        packet::Packet,
+    };
+    use std::{borrow::Cow, sync::atomic::AtomicUsize};
+
+    #[derive(Default)]
+    struct ObserveCartFeedback {
+        near_eat: AtomicUsize,
+        near_kinetic: AtomicUsize,
+        far_kinetic: AtomicUsize,
+        actor_kinetic: AtomicUsize,
+        actor_completion: AtomicUsize,
+        observer_completion: AtomicUsize,
+        starts: AtomicUsize,
+        stops: AtomicUsize,
+    }
+
+    impl EventRwHandler<PacketSentEvent> for ObserveCartFeedback {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut PacketSentEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                let name = event.player.gameprofile.name.as_str();
+                if event.packet_id == CSoundEffect::to_id(CURRENT_MC_VERSION)
+                    && let Ok(id) = event.payload.as_ref().get_var_int()
+                {
+                    if id.0 == Sound::EntityGenericEat as i32 + 1 && name == "deadmau5" {
+                        self.near_eat.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if id.0 == Sound::ItemSpearUse as i32 + 1 {
+                        let count = match name {
+                            "deadmau5" => &self.near_kinetic,
+                            "Grumm" => &self.far_kinetic,
+                            _ => &self.actor_kinetic,
+                        };
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if event.packet_id == CEntityStatus::to_id(CURRENT_MC_VERSION)
+                    && event.payload.last().copied() == Some(EntityStatus::UseItemComplete as u8)
+                {
+                    let count = if name == "Notch" {
+                        &self.actor_completion
+                    } else {
+                        &self.observer_completion
+                    };
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        }
+    }
+
+    impl EventRwHandler<GenericGameEvent> for ObserveCartFeedback {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut GenericGameEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if event.event_key == GameEvent::ItemInteractStart.name() {
+                    self.starts.fetch_add(1, Ordering::Relaxed);
+                } else if event.event_key == GameEvent::ItemInteractFinish.name() {
+                    self.stops.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        }
+    }
+
+    let folder = tempfile::tempdir()?;
+    let (server, world) = vehicle_world(&folder).await?;
+    let (java, _peer) = java_rider(&server, &world, "Notch")?;
+    let (near, _near_peer) = java_rider(&server, &world, "deadmau5")?;
+    let (far, _far_peer) = java_rider(&server, &world, "Grumm")?;
+    let (bedrock, mut actor_packets) = bedrock_rider(&server, &world, "jeb_").await?;
+    let (observer, mut observer_packets) = bedrock_rider(&server, &world, "Dinnerbone").await?;
+    java.get_entity().set_pos(CENTER);
+    // Player consumption remains audible to observers even when the player is silent.
+    java.get_entity().set_silent(true);
+    near.get_entity().set_pos(CENTER);
+    far.get_entity().set_pos(CENTER.add_raw(16.0, 0.0, 0.0));
+    for player in [&java, &near, &far] {
+        player
+            .client
+            .java()
+            .ok_or("Java player")?
+            .player
+            .store(Arc::new(Some(player.clone())));
+    }
+    let java_client = java.client.java().ok_or("Java player")?;
+    let bedrock_client = bedrock.client.bedrock().ok_or("Bedrock player")?;
+    let feedback = Arc::new(ObserveCartFeedback::default());
+    server
+        .plugin_manager
+        .register_blocking::<PacketSentEvent, _>(feedback.clone(), EventPriority::Normal, None);
+    server
+        .plugin_manager
+        .register_blocking::<GenericGameEvent, _>(feedback.clone(), EventPriority::Normal, None);
+
+    let send = |player: &Arc<crate::entity::player::Player>, stack: &ItemStack, sequence| {
+        player.inventory().set_held_item(stack.clone());
+        if Arc::ptr_eq(player, &java) {
+            java_client.handle_use_item(
+                player,
+                &SUseItem {
+                    hand: 0.into(),
+                    sequence,
+                    yaw: 0.0,
+                    pitch: -90.0,
+                },
+                &server,
+            );
+        } else {
+            bedrock_client.handle_inventory_action(
+                player,
+                super::boat_vehicle_tests::bedrock_use_item_transaction(0, stack, 1),
+            );
+        }
+    };
+    let consumable = |duration| {
+        ConsumableImpl::new(
+            duration,
+            ConsumeAnimation::Eat,
+            IdOr::Id(Sound::EntityGenericEat),
+            false,
+            Cow::Borrowed(&[ConsumeEffect::ClearAllEffects]),
+        )
+    };
+    let group = "exercise:instant_cart";
+    let timed_group = "exercise:timed_cart";
+    let mut instant = ItemStack::new(1, &Item::MINECART);
+    instant.set_data_component(consumable(0.0));
+    instant.set_data_component(UseCooldownImpl {
+        seconds: 1.0,
+        cooldown_group: Some(group.to_owned()),
+    });
+    instant.set_data_component(UseRemainderImpl {
+        remainder: Some(ItemStack::new(1, &Item::STICK)),
+    });
+    // The explicit clear action runs after the potion component awards Speed.
+    instant.set_data_component(PotionContentsImpl {
+        potion_id: Some(i32::from(Potion::SWIFTNESS.id)),
+        custom_color: None,
+        custom_effects: vec![],
+        custom_name: None,
+    });
+    let mut timed = ItemStack::new(1, &Item::MINECART);
+    timed.set_data_component(consumable(0.5));
+    timed.set_data_component(UseRemainderImpl {
+        remainder: Some(ItemStack::new(1, &Item::STICK)),
+    });
+    timed.set_data_component(UseCooldownImpl {
+        seconds: 1.0,
+        cooldown_group: Some(timed_group.to_owned()),
+    });
+    let mut kinetic = ItemStack::new(1, &Item::MINECART);
+    kinetic.set_data_component(KineticWeaponImpl {
+        contact_cooldown_ticks: 10,
+        delay_ticks: 0,
+        dismount_conditions: None,
+        knockback_conditions: None,
+        damage_conditions: None,
+        forward_movement: 0.0,
+        damage_multiplier: 1.0,
+        sound: Some(IdOr::Id(Sound::ItemSpearUse)),
+        hit_sound: None,
+    });
+
+    for (edition, player) in [&java, &bedrock].into_iter().enumerate() {
+        let uses = || player.get_stat(StatisticCategory::Used, i32::from(Item::MINECART.id));
+        send(player, &instant.copy_with_count(1), 1.into());
+        assert_eq!(player.inventory().held_item().get_item(), &Item::STICK);
+        assert_eq!(uses(), 1);
+        assert!(player.is_on_cooldown(group));
+        assert!(!player.living_entity.has_effect(&StatusEffect::SPEED));
+
+        let held = timed.copy_with_count(1);
+        send(player, &held, 2.into());
+        assert_eq!(player.inventory().held_item().uid, held.uid);
+        assert_eq!(uses(), 1);
+        let timer = &player.living_entity.item_use_time;
+        assert_eq!(timer.load(Ordering::Relaxed), 10);
+        for _ in 0..4 {
+            player.living_entity.tick(player.as_ref(), &server);
+        }
+        player.start_cooldown(timed_group.to_owned(), 5);
+        for _ in 0..5 {
+            player.living_entity.tick(player.as_ref(), &server);
+        }
+        assert_eq!(timer.load(Ordering::Relaxed), 1);
+        assert_eq!(feedback.near_eat.load(Ordering::Relaxed), edition * 3 + 2);
+        let completions = feedback.actor_completion.load(Ordering::Relaxed);
+        player.living_entity.tick(player.as_ref(), &server);
+        assert_eq!(player.inventory().held_item().get_item(), &Item::STICK);
+        assert_eq!(uses(), 2);
+        assert_eq!(
+            feedback.actor_completion.load(Ordering::Relaxed),
+            completions + usize::from(edition == 0)
+        );
+        assert_eq!(feedback.observer_completion.load(Ordering::Relaxed), 0);
+        let cooldowns = player
+            .item_cooldowns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            cooldowns.get(timed_group).map(|cooldown| cooldown.duration),
+            Some(20)
+        );
+        drop(cooldowns);
+
+        let held = kinetic.copy_with_count(1);
+        let starts = feedback.starts.load(Ordering::Relaxed);
+        let stops = feedback.stops.load(Ordering::Relaxed);
+        send(player, &held, 3.into());
+        assert_eq!(timer.load(Ordering::Relaxed), held.get_max_use_time());
+        player.living_entity.tick(player.as_ref(), &server);
+        send(player, &held, 4.into());
+        assert_eq!(timer.load(Ordering::Relaxed), held.get_max_use_time() - 1);
+        assert_eq!(
+            feedback.near_kinetic.load(Ordering::Relaxed),
+            edition * 2 + 1
+        );
+        assert_eq!(feedback.far_kinetic.load(Ordering::Relaxed), 0);
+        // Notch is the initiator in Java and a nearby observer of the Bedrock use.
+        assert_eq!(feedback.actor_kinetic.load(Ordering::Relaxed), edition);
+        assert_eq!(feedback.starts.load(Ordering::Relaxed), starts + 1);
+        let replacement = held.copy_with_count(1);
+        player.inventory().set_held_item(replacement);
+        player.living_entity.tick(player.as_ref(), &server);
+        assert_eq!(timer.load(Ordering::Relaxed), 0);
+        assert_eq!(feedback.stops.load(Ordering::Relaxed), stops + 1);
+        assert_eq!(uses(), 2);
+
+        let mut silent = kinetic.copy_with_count(1);
+        silent.remove_data_component(DataComponent::UseEffects);
+        send(player, &silent, 5.into());
+        assert!(timer.load(Ordering::Relaxed) > 0);
+        if edition == 0 {
+            let untouched = ItemStack::new(1, &Item::STICK);
+            player.inventory().set_slot(1, untouched);
+            java_client.handle_set_held_item(&server, player, &SSetHeldItem { slot: 1 });
+            assert_eq!(player.inventory().get_slot(0).uid, silent.uid);
+        } else {
+            player.living_entity.clear_active_hand();
+        }
+        assert_eq!(timer.load(Ordering::Relaxed), 0);
+        assert_eq!(feedback.starts.load(Ordering::Relaxed), starts + 1);
+        assert_eq!(feedback.stops.load(Ordering::Relaxed), stops + 1);
+    }
+
+    let sounds = |packets: &mut BedrockQueue| {
+        let mut count = 0;
+        while let Ok(packet) = packets.try_recv() {
+            if let Some((id, payload)) = crate::net::bedrock::split_raw_packet(&packet.data)
+                && i32::from(id) == CPlaySound::PACKET_ID
+                && payload
+                    .as_ref()
+                    .get_str()
+                    .is_ok_and(|name| name.as_ref() == "item.spear.use")
+            {
+                count += 1;
+            }
+        }
+        count
+    };
+    assert_eq!(sounds(&mut observer_packets), 4);
+    assert_eq!(sounds(&mut actor_packets), 2);
+    for player in [&bedrock, &observer] {
+        let client = player.client.bedrock().ok_or("Bedrock player")?;
+        client.clear_player();
+        client.close().await;
+    }
+    for player in [&java, &near, &far] {
+        let client = player.client.java().ok_or("Java player")?;
+        client.close();
+        client.player.store(Arc::new(None));
+    }
+    world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_cart_tick_does_not_decrement_reentrant_replacement_use() -> TestResult {
+    use crate::{
+        entity::player::Player,
+        item::items::cart_air_use::{CartAirUseResult, use_cart_in_air},
+    };
+    use pumpkin_data::{
+        data_component_impl::{ConsumableImpl, ConsumeAnimation, IdOr},
+        item::Item,
+        item_stack::ItemStack,
+    };
+    use pumpkin_util::Hand;
+    use std::borrow::Cow;
+
+    struct ReplaceUse {
+        actor: Arc<Player>,
+        stack: ItemStack,
+        pending: AtomicBool,
+    }
+
+    impl EventRwHandler<PacketSentEvent> for ReplaceUse {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut PacketSentEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if event.player.gameprofile.name == "deadmau5"
+                    && event.packet_id == CSoundEffect::to_id(CURRENT_MC_VERSION)
+                    && event
+                        .payload
+                        .as_ref()
+                        .get_var_int()
+                        .is_ok_and(|id| id.0 == Sound::EntityGenericEat as i32 + 1)
+                    && self.pending.swap(false, Ordering::Relaxed)
+                {
+                    let actor = &self.actor;
+                    actor.living_entity.clear_active_hand();
+                    actor.inventory().set_slot(0, self.stack.clone());
+                    let result =
+                        use_cart_in_air(actor, Hand::Right, 0, &self.stack, &actor.world());
+                    assert!(result == CartAirUseResult::Use);
+                }
+            })
+        }
+    }
+
+    let folder = tempfile::tempdir()?;
+    let (server, world) = vehicle_world(&folder).await?;
+    let (actor, _actor_peer) = java_rider(&server, &world, "Notch")?;
+    let (observer, _observer_peer) = java_rider(&server, &world, "deadmau5")?;
+    actor.get_entity().set_pos(CENTER);
+    observer.get_entity().set_pos(CENTER);
+    let observer_client = observer.client.java().ok_or("Java observer")?;
+    observer_client
+        .player
+        .store(Arc::new(Some(observer.clone())));
+
+    let mut stack = ItemStack::new(1, &Item::MINECART);
+    let consumable = |seconds| {
+        ConsumableImpl::new(
+            seconds,
+            ConsumeAnimation::Eat,
+            IdOr::Id(Sound::EntityGenericEat),
+            false,
+            Cow::Borrowed(&[]),
+        )
+    };
+    stack.set_data_component(consumable(0.5));
+    actor.inventory().set_slot(0, stack.clone());
+    assert!(use_cart_in_air(&actor, Hand::Right, 0, &stack, &world) == CartAirUseResult::Use);
+    // Reuse the physical stack and give the replacement the same duration
+    // as the old action has left. Only the revision distinguishes the timers.
+    let mut replacement = stack.clone();
+    replacement.set_data_component(consumable(0.2));
+    let restart = Arc::new(ReplaceUse {
+        actor: actor.clone(),
+        stack: replacement.clone(),
+        pending: AtomicBool::new(true),
     });
     server
         .plugin_manager
-        .register_blocking::<EntityMountEvent, _>(effects.clone(), EventPriority::Normal, None);
+        .register_blocking::<PacketSentEvent, _>(restart.clone(), EventPriority::Normal, None);
+    for _ in 0..6 {
+        actor.living_entity.tick(actor.as_ref(), &server);
+    }
+    let timer = &actor.living_entity.item_use_time;
+    assert_eq!(timer.load(Ordering::Relaxed), 4);
+    assert!(restart.pending.load(Ordering::Relaxed));
+    actor.living_entity.tick(actor.as_ref(), &server);
+    assert!(!restart.pending.load(Ordering::Relaxed));
+    assert_eq!(timer.load(Ordering::Relaxed), 4);
+    assert_eq!(actor.inventory().held_item().uid, stack.uid);
+    assert!(actor.inventory().held_item().are_equal(&replacement));
+
+    observer_client.close();
+    observer_client.player.store(Arc::new(None));
+    world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "The two use ticks share their target setup, source, and advancement listener."
+)]
+async fn configured_cart_kinetic_contacts_use_default_range_and_preserve_the_physical_source()
+-> TestResult {
+    use crate::{
+        entity::player::Player, plugin::api::events::entity::entity_damage::EntityDamageEvent,
+    };
+    use pumpkin_data::{
+        Advancement,
+        attributes::Attributes,
+        data_component_impl::{
+            AttackRangeImpl, KineticConditionImpl, KineticWeaponImpl, MaxDamageImpl, WeaponImpl,
+        },
+        item::Item,
+        item_stack::ItemStack,
+    };
+    use pumpkin_protocol::java::server::play::SUseItem;
+
+    struct SelectOtherSlotOnContact {
+        player: Arc<Player>,
+        target_id: i32,
+    }
+
+    impl EventRwHandler<EntityDamageEvent> for SelectOtherSlotOnContact {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut EntityDamageEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if event.entity_id == self.target_id && event.damage_type == DamageType::SPEAR {
+                    self.player.inventory().set_selected_slot(1);
+                }
+            })
+        }
+    }
+
+    let folder = tempfile::tempdir()?;
+    let (server, world) = vehicle_world(&folder).await?;
+    world
+        .level
+        .loaded_chunks
+        .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+    let (player, _peer) = java_rider(&server, &world, "Notch")?;
+    player.get_entity().set_pos(Vector3::new(8.5, 64.0, 6.5));
+    player
+        .living_entity
+        .set_attribute_base(&Attributes::ENTITY_INTERACTION_RANGE, 2.5);
+    let spawn_pig = |x, z| {
+        let pig = PigEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(x, 65.0, z),
+            &EntityType::PIG,
+        ));
+        world.spawn_entity(pig.clone());
+        pig
+    };
+    let targets = [7.6, 8.0, 8.4, 8.8].map(|z| spawn_pig(8.5, z));
+    let far_target = spawn_pig(8.5, 9.7);
+    let side_target = spawn_pig(9.05, 8.5);
+    let health = |pig: &PigEntity| pig.mob_entity.living_entity.health.load();
+    let initial_health = health(far_target.as_ref());
+    let advancement = Advancement::ADVENTURE_SPEAR_MANY_MOBS;
+    let progress = || {
+        player
+            .advancements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    };
+    let advancement_started_done = {
+        let mut initial_progress = progress();
+        initial_progress.set_player(&player);
+        initial_progress
+            .progress
+            .get_mut_or_start_progress(advancement);
+        initial_progress.register_listeners(advancement);
+        initial_progress
+            .progress
+            .get_mut_or_start_progress(advancement)
+            .is_done()
+    };
+    assert!(!advancement_started_done);
+    let has_advancement = || {
+        progress()
+            .progress
+            .get_mut_or_start_progress(advancement)
+            .is_done()
+    };
     server
         .plugin_manager
-        .register_blocking::<GenericGameEvent, _>(effects.clone(), EventPriority::Normal, None);
-    let cart_entity = cart.get_entity();
-    cart_entity.set_has_no_gravity(true);
-    let advance = || {
-        cart_entity.set_pos(CENTER);
-        cart_entity.velocity.store(Vector3::new(0.2, 0.0, 0.0));
-        cart.tick(cart.as_ref(), &server);
-        assert!(cart_entity.velocity.load().x > 0.1);
-    };
-    let dropped_leads = || {
-        world
-            .entities
-            .load()
-            .iter()
-            .filter_map(|entity| entity.cast_any().downcast_ref::<ItemEntity>())
-            .filter(|item| {
-                item.get_item_stack()
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get_item()
-                    == &Item::LEAD
-            })
-            .count()
-    };
+        .register_blocking::<EntityDamageEvent, _>(
+            Arc::new(SelectOtherSlotOnContact {
+                player: player.clone(),
+                target_id: far_target.get_entity().entity_id,
+            }),
+            EventPriority::Normal,
+            None,
+        );
 
-    advance();
-    assert!(!cart.is_vehicle());
-    assert!(!pig.is_passenger());
-    assert_eq!(passenger.pose.load(), EntityPose::Crouching);
-    assert!(passenger.is_leashed());
-    assert_eq!(dropped_leads(), 0);
-    assert_eq!(effects.mounts.load(Ordering::Relaxed), 0);
+    let mut cart = ItemStack::new(1, &Item::MINECART);
+    cart.set_data_component(KineticWeaponImpl {
+        contact_cooldown_ticks: 10,
+        delay_ticks: 0,
+        dismount_conditions: None,
+        knockback_conditions: None,
+        damage_conditions: Some(KineticConditionImpl {
+            max_duration_ticks: 20,
+            min_speed: 0.0,
+            min_relative_speed: 0.0,
+        }),
+        forward_movement: 0.0,
+        damage_multiplier: 1.0,
+        sound: None,
+        hit_sound: None,
+    });
+    cart.set_data_component(MaxDamageImpl { max_damage: 32 });
+    cart.set_data_component(WeaponImpl {
+        item_damage_per_attack: 1,
+        disable_blocking_for_seconds: 0.0,
+    });
+    assert!(cart.get_data_component::<AttackRangeImpl>().is_none());
+    let source_uid = cart.uid;
+    let sword = ItemStack::new(1, &Item::IRON_SWORD);
+    let sword_uid = sword.uid;
+    let inventory = player.inventory();
+    inventory.set_slot(0, cart);
+    inventory.set_slot(1, sword);
+    player.client.java().ok_or("Java player")?.handle_use_item(
+        &player,
+        &SUseItem {
+            hand: 0.into(),
+            sequence: 1.into(),
+            yaw: 0.0,
+            pitch: 0.0,
+        },
+        &server,
+    );
 
-    effects.veto.store(false, Ordering::Relaxed);
-    advance();
-    assert_mounted(cart_entity, passenger);
-    assert_eq!(cart_entity.pos.load(), destination);
-    assert_eq!(passenger.pose.load(), EntityPose::Standing);
-    assert!(!passenger.is_leashed());
-    assert_eq!(dropped_leads(), 1);
-    assert_eq!(effects.mounts.load(Ordering::Relaxed), 1);
+    player.living_entity.tick(player.as_ref(), &server);
+    assert!(targets.iter().all(|target| health(target) < initial_health));
+    assert_eq!(inventory.get_slot(0).get_damage(), 4);
+    assert_eq!(health(far_target.as_ref()), initial_health);
+    assert_eq!(health(side_target.as_ref()), initial_health);
+    assert!(!has_advancement());
+
+    far_target
+        .get_entity()
+        .set_pos(Vector3::new(8.5, 65.0, 9.0));
+    player.living_entity.tick(player.as_ref(), &server);
+    assert!(health(far_target.as_ref()) < initial_health);
+    assert_eq!(inventory.get_slot(0).uid, source_uid);
+    assert_eq!(inventory.get_slot(0).get_damage(), 5);
+    assert_eq!(inventory.held_item().uid, sword_uid);
+    assert_eq!(inventory.held_item().get_damage(), 0);
+    assert!(has_advancement());
     world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn java_cart_air_equipment_uses_packet_rotation_and_resets_attack() -> TestResult {
+    use pumpkin_data::{
+        data_component_impl::{EquipmentSlot, EquippableImpl},
+        item::Item,
+        item_stack::ItemStack,
+    };
+    use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
+    use pumpkin_protocol::java::server::play::SUseItem;
+
+    let folder = tempfile::tempdir()?;
+    let (server, world) = vehicle_world(&folder).await?;
+    let (placer, _peer) = java_rider(&server, &world, "Notch")?;
+    placer.get_entity().set_pos(Vector3::new(8.5, 65.0, 6.5));
+    placer.get_entity().set_rotation(0.0, 0.0);
+    world
+        .level
+        .loaded_chunks
+        .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+    let mut data = NbtCompound::new();
+    data.put_string("slot", "head".to_owned());
+    let mut cart = ItemStack::new(1, &Item::MINECART);
+    cart.set_data_component(
+        EquippableImpl::read_data(&NbtTag::Compound(data)).ok_or("equippable cart")?,
+    );
+    placer.inventory().set_held_item(cart);
+    placer.last_attacked_ticks.store(20, Ordering::Relaxed);
+    placer.client.java().ok_or("Java placer")?.handle_use_item(
+        &placer,
+        &SUseItem {
+            hand: 0.into(),
+            sequence: 1.into(),
+            yaw: 450.0,
+            pitch: -485.0,
+        },
+        &server,
+    );
+    assert_eq!(placer.rotation(), (90.0, -90.0));
+    let inventory = placer.inventory();
+    let head = inventory
+        .equipment_slot_index(&EquipmentSlot::HEAD)
+        .ok_or("head slot")?;
+    assert_eq!(inventory.get_slot(head).get_item(), &Item::MINECART);
+    assert!(inventory.held_item().is_empty());
+    assert_eq!(placer.last_attacked_ticks.load(Ordering::Relaxed), 0);
+    world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_cart_completion_keeps_earned_items_after_world_transfer() -> TestResult {
+    use crate::plugin::api::events::player::player_statistic_increment::PlayerStatisticIncrementEvent;
+    use pumpkin_data::{
+        data_component_impl::{ConsumableImpl, ConsumeAnimation, IdOr, UseRemainderImpl},
+        item::Item,
+        item_stack::ItemStack,
+        statistic::StatisticCategory,
+    };
+    use pumpkin_protocol::java::server::play::SUseItem;
+    use std::{borrow::Cow, sync::atomic::AtomicUsize};
+
+    struct TransferDuringConsumption(Arc<World>);
+    impl EventRwHandler<PlayerStatisticIncrementEvent> for TransferDuringConsumption {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut PlayerStatisticIncrementEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                event.player.get_entity().world.store(self.0.clone());
+            })
+        }
+    }
+    #[derive(Default)]
+    struct DestinationEvents(AtomicUsize);
+    impl EventRwHandler<GenericGameEvent> for DestinationEvents {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut GenericGameEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if event.event_key == GameEvent::Eat.name()
+                    || event.event_key == GameEvent::ItemInteractFinish.name()
+                {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        }
+    }
+
+    let origin_folder = tempfile::tempdir()?;
+    let destination_folder = tempfile::tempdir()?;
+    let (server, origin) = vehicle_world(&origin_folder).await?;
+    let (destination_server, destination) = vehicle_world(&destination_folder).await?;
+    let (player, _peer) = java_rider(&server, &origin, "Notch")?;
+    let events = Arc::new(DestinationEvents::default());
+    server
+        .plugin_manager
+        .register_blocking::<PlayerStatisticIncrementEvent, _>(
+            Arc::new(TransferDuringConsumption(destination.clone())),
+            EventPriority::Normal,
+            None,
+        );
+    destination_server
+        .plugin_manager
+        .register_blocking::<GenericGameEvent, _>(events.clone(), EventPriority::Normal, None);
+    let mut cart = ItemStack::new(1, &Item::MINECART);
+    cart.set_data_component(ConsumableImpl::new(
+        0.05,
+        ConsumeAnimation::Eat,
+        IdOr::Id(Sound::EntityGenericEat),
+        false,
+        Cow::Borrowed(&[]),
+    ));
+    cart.set_data_component(UseRemainderImpl {
+        remainder: Some(ItemStack::new(1, &Item::STICK)),
+    });
+    player.inventory().set_held_item(cart);
+    player.client.java().ok_or("Java player")?.handle_use_item(
+        &player,
+        &SUseItem {
+            hand: 0.into(),
+            sequence: 1.into(),
+            yaw: 0.0,
+            pitch: 0.0,
+        },
+        &server,
+    );
+    assert_eq!(
+        player.living_entity.item_use_time.load(Ordering::Relaxed),
+        1
+    );
+    player.living_entity.tick(player.as_ref(), &server);
+    assert!(Arc::ptr_eq(&player.world(), &destination));
+    assert_eq!(
+        player.get_stat(StatisticCategory::Used, i32::from(Item::MINECART.id)),
+        1
+    );
+    assert_eq!(player.inventory().held_item().get_item(), &Item::STICK);
+    assert_eq!(events.0.load(Ordering::Relaxed), 0);
+    origin.level.shutdown().await;
+    destination.level.shutdown().await;
     Ok(())
 }

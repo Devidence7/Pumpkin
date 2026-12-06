@@ -124,15 +124,35 @@ pub(super) fn commit_item_use<T>(
     duration: Option<i32>,
     debit: impl FnOnce() -> Option<T>,
 ) -> Option<(T, Option<ItemCooldown>)> {
+    record_item_use(player, group, duration, debit, true)
+}
+
+pub(super) fn complete_item_use<T>(
+    player: &Player,
+    group: &str,
+    duration: Option<i32>,
+    debit: impl FnOnce() -> Option<T>,
+) -> Option<(T, Option<ItemCooldown>)> {
+    record_item_use(player, group, duration, debit, false)
+}
+
+fn record_item_use<T>(
+    player: &Player,
+    group: &str,
+    duration: Option<i32>,
+    debit: impl FnOnce() -> Option<T>,
+    require_eligible: bool,
+) -> Option<(T, Option<ItemCooldown>)> {
     let mut cooldowns = player
         .item_cooldowns
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let group = Player::cooldown_group_key(group);
     let tick = player.tick_counter.load(Ordering::Relaxed);
-    if cooldowns
-        .get(group)
-        .is_some_and(|cooldown| tick.saturating_sub(cooldown.start_tick) < cooldown.duration)
+    if require_eligible
+        && cooldowns
+            .get(group)
+            .is_some_and(|cooldown| tick.saturating_sub(cooldown.start_tick) < cooldown.duration)
     {
         return None;
     }

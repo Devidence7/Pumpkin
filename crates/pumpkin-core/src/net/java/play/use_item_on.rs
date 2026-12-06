@@ -58,7 +58,9 @@ impl JavaClient {
         let mut item = inventory.get_slot(slot_index);
         let before = item.clone();
         let item_id = item.item.id;
-        let is_vehicle = !was_spectator && server.item_registry.uses_boat_placement(item_id);
+        let is_boat = server.item_registry.uses_boat_placement(item_id);
+        let minecart = server.item_registry.minecart_item(item_id);
+        let is_vehicle = !was_spectator && (is_boat || minecart.is_some());
         let is_firework = server
             .item_registry
             .get_pumpkin_item(item_id)
@@ -213,6 +215,32 @@ impl JavaClient {
                     )
                     .color_named(NamedColor::Red),
                     true,
+                );
+            }
+            self.correct_block_use(player, &world, &position, face);
+            return Ok(());
+        }
+
+        if minecart.is_some() {
+            let placed_rail = crate::item::items::minecart::MinecartItem::place_from_slot(
+                &before, player, hand, slot_index, &world, position,
+            );
+            if let Some(rail_state) = placed_rail {
+                trigger_item_used_on_block_advancement(
+                    player,
+                    &world,
+                    &position,
+                    block,
+                    &before,
+                    Some(rail_state),
+                );
+                Self::send_vehicle_block_use_feedback(
+                    version,
+                    player,
+                    &world,
+                    hand,
+                    &before,
+                    &BlockActionResult::Success,
                 );
             }
             self.correct_block_use(player, &world, &position, face);

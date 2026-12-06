@@ -3,7 +3,10 @@ use super::item_stack_request::SlotUpdate;
 use super::*;
 use crate::block::UseWithItemArgs;
 use crate::item::{
-    items::firework_rocket::FireworkRocketItem, registry::should_try_block_placement,
+    items::{
+        cart_air_use::use_cart_in_air, firework_rocket::FireworkRocketItem, minecart::MinecartItem,
+    },
+    registry::should_try_block_placement,
 };
 use crate::world::World;
 use pumpkin_data::Block;
@@ -16,6 +19,7 @@ struct VehicleBlockClick<'a> {
     world: &'a Arc<World>,
     data: &'a UseItemTransactionData,
     block: &'static Block,
+    hand: Hand,
     slot_type: EquipmentSlot,
     slot: usize,
     source: ItemStack,
@@ -59,13 +63,14 @@ impl VehicleBlockClick<'_> {
         }
     }
 
-    fn handle(&self, vehicle_click: bool) -> bool {
+    fn handle(&self, vehicle_click: bool, minecart_click: bool) -> bool {
         let Self {
             player,
             server,
             world,
             data,
             block,
+            hand,
             slot_type,
             slot,
             source,
@@ -138,6 +143,17 @@ impl VehicleBlockClick<'_> {
             || held.is_empty()
         {
             return false;
+        }
+        if minecart_click {
+            return MinecartItem::place_from_slot(
+                source,
+                player,
+                *hand,
+                *slot,
+                world,
+                data.block_position,
+            )
+            .is_some();
         }
         if vehicle_click {
             return false;
@@ -274,11 +290,11 @@ impl BedrockClient {
         if held.uid != expected.uid || !held.are_equal(expected) {
             return false;
         }
-        let Some(boat) = server.item_registry.boat_item(held.get_item().id) else {
-            return false;
-        };
-        let (yaw, pitch) = player.rotation();
-        boat.place_from_hand_in_world(&held, player, yaw, pitch, hand, world)
+        if let Some(boat) = server.item_registry.boat_item(held.get_item().id) {
+            let (yaw, pitch) = player.rotation();
+            return boat.place_from_hand_in_world(&held, player, yaw, pitch, hand, world);
+        }
+        use_cart_in_air(player, hand, slot, &held, world).consumes_action()
     }
 
     fn handle_vehicle_transaction(
@@ -299,7 +315,11 @@ impl BedrockClient {
         let slot = inventory.equipment_slot_index(&slot_type)?;
         let held = inventory.get_slot(slot);
         let descriptor = descriptor_to_stack(&data.item_in_hand);
-        let uses_vehicle = |id| server.item_registry.uses_boat_placement(id);
+        let minecart = server.item_registry.minecart_item(held.get_item().id);
+        let uses_vehicle = |id| {
+            server.item_registry.uses_boat_placement(id)
+                || server.item_registry.minecart_item(id).is_some()
+        };
         let vehicle_click =
             uses_vehicle(held.get_item().id) || uses_vehicle(descriptor.get_item().id);
         let protect_main_hand = data.action_type.0 == 0
@@ -331,11 +351,12 @@ impl BedrockClient {
                 world: &world,
                 data,
                 block,
+                hand,
                 slot_type,
                 slot,
                 source: held,
             }
-            .handle(vehicle_click),
+            .handle(vehicle_click, minecart.is_some()),
         )
     }
 

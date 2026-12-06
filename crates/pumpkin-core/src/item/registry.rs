@@ -65,6 +65,13 @@ impl ItemRegistry {
         self.items.get(&id)?.0.as_any().downcast_ref()
     }
 
+    pub(crate) fn minecart_item(
+        &self,
+        id: u16,
+    ) -> Option<&crate::item::items::minecart::MinecartItem> {
+        self.get_pumpkin_item(id)?.as_any().downcast_ref()
+    }
+
     pub(crate) fn uses_boat_placement(&self, id: u16) -> bool {
         self.boat_item(id).is_some()
     }
@@ -86,6 +93,21 @@ impl ItemRegistry {
         let registration = self.items.get(&item.id);
         if let Some(boat) = self.boat_item(item.id) {
             boat.place_from_hand(stack, player, yaw, pitch, hand);
+            return;
+        }
+        if self.minecart_item(item.id).is_some() {
+            if let Some(slot) = player
+                .inventory()
+                .equipment_slot_index(&crate::entity::hand_equipment_slot(hand))
+            {
+                crate::item::items::cart_air_use::use_cart_in_air(
+                    player,
+                    hand,
+                    slot,
+                    stack,
+                    &player.world(),
+                );
+            }
             return;
         }
         let cooldown = stack.get_use_cooldown();
@@ -170,6 +192,10 @@ impl ItemRegistry {
         user: &dyn crate::entity::EntityBase,
         remaining_use_ticks: i32,
     ) {
+        // Guarded cart ticks are driven by the living entity that owns the source slot.
+        if self.minecart_item(stack.item.id).is_some() {
+            return;
+        }
         if let Some(behaviour) = self.get_pumpkin_item(stack.item.id) {
             behaviour.on_use_tick(stack, user, remaining_use_ticks);
         } else if stack
@@ -200,6 +226,10 @@ impl ItemRegistry {
         block: &Block,
         server: &Server,
     ) -> BlockActionResult {
+        if let Some(cart) = self.minecart_item(stack.item.id) {
+            return cart.use_on_block(stack, player, location, face, cursor_pos, block, server);
+        }
+
         let cooldown = stack.get_use_cooldown().cloned();
         let cooldown_group = cooldown
             .as_ref()

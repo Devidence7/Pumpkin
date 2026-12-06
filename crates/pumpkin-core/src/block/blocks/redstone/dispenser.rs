@@ -268,8 +268,9 @@ impl BlockBehaviour for DispenserBlock {
                     position: args.position,
                     facing: props.facing,
                 };
-                if BoatItem::ids().contains(&item.item.id) {
-                    Self::dispense_boat(&ctx, dispenser, slot_index, &item);
+                let is_boat = BoatItem::ids().contains(&item.item.id);
+                if is_boat || MinecartType::from_item(item.item).is_some() {
+                    Self::dispense_vehicle(&ctx, dispenser, slot_index, &item, is_boat);
                 } else {
                     Self::dispense(&ctx, dispenser, &mut item);
                     dispenser.set_stack(slot_index, item);
@@ -327,11 +328,7 @@ impl DispenserBlock {
             return;
         }
 
-        if let Some(kind) = MinecartType::from_item(item.item) {
-            if !Self::dispense_minecart(ctx, item, kind) {
-                Self::drop_item(ctx, item);
-            }
-        } else if item.item.id == Item::ARMOR_STAND.id {
+        if item.item.id == Item::ARMOR_STAND.id {
             // Armor stands
             if !Self::dispense_armor_stand(ctx, item) {
                 Self::drop_item(ctx, item);
@@ -523,11 +520,12 @@ impl DispenserBlock {
             && ctx.world.get_entities_at_box(&bounding_box).is_empty()
     }
 
-    fn dispense_boat(
+    fn dispense_vehicle(
         ctx: &DispenseContext<'_>,
         dispenser: &DispenserBlockEntity,
         slot: usize,
         item: &ItemStack,
+        is_boat: bool,
     ) {
         if !Self::allow_dispense(ctx, item) {
             return;
@@ -559,7 +557,11 @@ impl DispenserBlock {
             consumed
         };
 
-        let entity = Self::create_dispensed_boat(ctx, item);
+        let entity = if is_boat {
+            Self::create_dispensed_boat(ctx, item)
+        } else {
+            Self::create_dispensed_minecart(ctx, item)
+        };
         let ejected = entity.is_none();
         let entity =
             entity.unwrap_or_else(|| Self::create_ejected_item(ctx, item.copy_with_count(1), 0));
@@ -1108,12 +1110,12 @@ impl DispenserBlock {
         }
     }
 
-    /// Vanilla `MinecartDispenseItemBehavior.execute`.
-    fn dispense_minecart(
+    /// Vanilla `MinecartDispenseItemBehavior.execute` placement.
+    fn create_dispensed_minecart(
         ctx: &DispenseContext<'_>,
-        item: &mut ItemStack,
-        kind: MinecartType,
-    ) -> bool {
+        item: &ItemStack,
+    ) -> Option<Arc<dyn EntityBase>> {
+        let kind = MinecartType::from_item(item.item)?;
         let shape_at = |pos: &BlockPos| {
             let (block, state_id) = ctx.world.get_block_and_state_id(pos);
             rails_tag_shape(block, state_id)
@@ -1131,10 +1133,9 @@ impl DispenserBlock {
                 -0.9
             }
         } else {
-            return false;
+            return None;
         };
 
-        let dispensed = item.split(1);
         let normal = to_normal(ctx.facing);
         let center = ctx.position.to_centered_f64();
         let spawn_pos = Vector3::new(
@@ -1143,17 +1144,13 @@ impl DispenserBlock {
             normal.z.mul_add(1.125, center.z),
         );
 
-        let minecart = Arc::new(AbstractMinecart::create(
+        Some(Arc::new(AbstractMinecart::create(
             ctx.world.clone(),
             spawn_pos,
             kind,
-            &dispensed,
+            item,
             None,
-        ));
-        ctx.world.spawn_entity(minecart);
-
-        Self::play_dispense_effects(ctx, WorldEvent::SoundDispenserDispense);
-        true
+        )))
     }
 
     fn dispense_shears(ctx: &DispenseContext<'_>, item: &mut ItemStack) {

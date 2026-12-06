@@ -6414,6 +6414,153 @@ mod tests {
         Ok(())
     }
 
+    struct TeleportOnTrack(Arc<AbstractMinecart>, AtomicBool);
+    impl EventRwHandler<PacketSentEvent> for TeleportOnTrack {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut PacketSentEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                let cart = self.0.get_entity();
+                if event.packet_id == CMoveMinecartAlongTrack::to_id(CURRENT_MC_VERSION)
+                    && event
+                        .payload
+                        .as_ref()
+                        .get_var_int()
+                        .is_ok_and(|id| id.0 == cart.entity_id)
+                    && !self.1.swap(true, Relaxed)
+                {
+                    cart.teleport(cart.pos.load(), None, None, &cart.world.load());
+                    event
+                        .extra_packets
+                        .push((event.packet_id, event.payload.clone()));
+                }
+            })
+        }
+    }
+
+    fn place_experimental_track_slope(world: &World) {
+        use pumpkin_data::{
+            Block,
+            block_properties::{RailLikeProperties, RailShape},
+        };
+        use pumpkin_world::chunk::ChunkData;
+
+        let chunk = ChunkData::empty_sync(0, 0);
+        for z in 8..=9 {
+            chunk.set_block_absolute_y(8, 63, z, Block::STONE.default_state.id);
+        }
+        let flat = Block::RAIL.default_state.id;
+        let mut slope = RailLikeProperties::from_state_id(flat);
+        slope.shape = RailShape::AscendingSouth;
+        chunk.set_block_absolute_y(8, 64, 8, flat);
+        chunk.set_block_absolute_y(8, 64, 9, slope.to_state_id(&Block::RAIL));
+        chunk.set_block_absolute_y(8, 64, 10, Block::STONE.default_state.id);
+        chunk.set_block_absolute_y(8, 65, 10, flat);
+        world.level.loaded_chunks.insert(Vector2::new(0, 0), chunk);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn experimental_track_steps_respect_same_position_teleports() -> TestResult {
+        use pumpkin_world::world_info::feature_flags::MINECART_IMPROVEMENTS;
+
+        let folder = tempfile::tempdir()?;
+        let (server, world) = vehicle_world(&folder).await?;
+        server.level_info.rcu(|current| {
+            let mut next = (**current).clone();
+            next.enabled_features.push(MINECART_IMPROVEMENTS.to_owned());
+            next
+        });
+        place_experimental_track_slope(&world);
+        let (viewer, peer) = java_rider(&server, &world, "Notch")?;
+        let client = viewer.client.java().ok_or("Java viewer")?;
+        client.player.store(Arc::new(Some(viewer.clone())));
+        let mut decoder = TCPNetworkDecoder::new(BufReader::new(peer));
+        let (cart, tracked) = watched_cart(&world, &viewer)?;
+        assert!(cart.uses_experimental_movement());
+        let entity = cart.get_entity();
+        entity.set_pos(CENTER.add_raw(0.0, 0.0, 0.35));
+        entity.velocity.store(Vector3::new(0.0, 0.0, 0.35));
+        let track_id = CMoveMinecartAlongTrack::to_id(CURRENT_MC_VERSION);
+
+        cart.tick(cart.as_ref(), &server);
+        assert!(entity.pos.load().z > 9.0);
+        assert!(entity.pos.load().y > CENTER.y + 0.1);
+        tracked.send_changes(&world);
+        let packets = queued_packets(client, &mut decoder).await?;
+        let step = packets
+            .iter()
+            .find(|packet| packet.id == track_id)
+            .ok_or("Initial track packet")?;
+        let mut track: &[u8] = step.payload.as_ref();
+        assert_eq!(track.get_var_int()?.0, entity.entity_id);
+        let steps = track.get_var_int()?.0;
+        assert!(
+            steps > 1,
+            "flat-to-slope travel should retain intermediate steps"
+        );
+        let position_bytes = 3 * size_of::<f64>();
+        let step_bytes = position_bytes * 2 + 2 + size_of::<f32>();
+        let last = (usize::try_from(steps)? - 1) * step_bytes;
+        let mut final_step = &track[last..];
+        let client_position = Vector3::new(
+            final_step.get_f64_be()?,
+            final_step.get_f64_be()?,
+            final_step.get_f64_be()?,
+        );
+        let vanilla = Vector3::new(8.5, 64.283_427_496_861_02, 9.183_437_496_860_773);
+        assert!(client_position.squared_distance_to_vec(&vanilla) < 1.0e-12);
+        let normal_weight = step
+            .payload
+            .as_ref()
+            .last_chunk::<4>()
+            .ok_or("Track weight")?;
+        assert_ne!(normal_weight, &1.0f32.to_be_bytes());
+
+        cart.tick(cart.as_ref(), &server);
+        let at = entity.pos.load();
+        let epoch = entity.vehicle_motion_epoch();
+        entity.teleport(at, None, None, &world);
+        assert_ne!(entity.vehicle_motion_epoch(), epoch);
+        entity.sync_position.store(true, Relaxed);
+        tracked.send_changes(&world);
+        let packets = queued_packets(client, &mut decoder).await?;
+        let step = packets
+            .iter()
+            .find(|packet| packet.id == track_id)
+            .ok_or("Post-teleport track snapshot")?;
+        let expected = MinecartStep {
+            position: at,
+            movement: entity.velocity.load(),
+            yaw: entity.yaw.load(),
+            pitch: entity.pitch.load(),
+            weight: 1.0,
+        };
+        let mut payload = Vec::new();
+        CMoveMinecartAlongTrack::new(entity.entity_id.into(), &[expected])
+            .write_packet_data(&mut payload, &CURRENT_MC_VERSION)?;
+        assert_eq!(step.payload.as_ref(), payload);
+
+        let listener = Arc::new(TeleportOnTrack(cart.clone(), AtomicBool::new(false)));
+        server
+            .plugin_manager
+            .register_blocking::<PacketSentEvent, _>(listener.clone(), EventPriority::Normal, None);
+        cart.tick(cart.as_ref(), &server);
+        entity.sync_position.store(true, Relaxed);
+        tracked.send_changes(&world);
+        assert!(listener.1.load(Relaxed));
+        let packets = queued_packets(client, &mut decoder).await?;
+        assert!(packets.iter().all(|packet| packet.id != track_id));
+        assert!(
+            packets
+                .iter()
+                .any(|packet| packet.id == CEntityPositionSync::to_id(CURRENT_MC_VERSION))
+        );
+        world.level.shutdown().await;
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tracked_cart_removal_from_velocity_observer_sends_only_despawn() -> TestResult {
         let folder = tempfile::tempdir()?;

@@ -444,10 +444,7 @@ pub(crate) fn include_vehicle_event_listeners<'a>(
                 union(&base.bounding_box.load(), &reach.body),
             );
         }
-        // Legacy carts can dispatch the shared mount and dismount events during their tick.
-        if entity.vehicle_contact_tick_reach().is_some()
-            || entity.cast_any().is::<AbstractMinecart>()
-        {
+        if entity.vehicle_contact_tick_reach().is_some() {
             vehicles.push(index);
         }
     }
@@ -511,23 +508,6 @@ impl EntityReach {
                         || [EntityType::MINECART, EntityType::CHEST_MINECART]
                             .contains(base.entity_type),
                 }
-            }
-            // Chest carts change blocks only through contact callbacks along their move. Knockback
-            // before their turn isn't clamped vertically, so the whole body counts.
-            Self::Conservative(reach)
-                if entity.get_entity().entity_type == &EntityType::CHEST_MINECART
-                    && entity.cast_any().is::<AbstractMinecart>()
-                    && reach.links.is_empty() =>
-            {
-                let world = entity.get_entity().world.load();
-                if world
-                    .server
-                    .upgrade()
-                    .is_some_and(|server| server.plugin_manager.has_handlers::<PacketSentEvent>())
-                {
-                    return BlockWriteCheck::Unconditional;
-                }
-                BlockWriteCheck::Contact
             }
             _ => BlockWriteCheck::Unconditional,
         }
@@ -1816,6 +1796,191 @@ mod tests {
         let listener_id = listener.get_entity().entity_id;
         assert!(cart_reach.entities.max.x < listener.get_entity().pos.load().x);
         assert!(cart_reach.links.contains(&listener_id));
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vehicle_links_a_listener_that_can_move_into_event_range()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::{passive::allay::AllayEntity, vehicle::minecart::AbstractMinecart};
+
+        let directory = tempfile::tempdir()?;
+        let world = crate::entity::ai::test_support::world(&directory);
+        let cart = AbstractMinecart::from_entity(Entity::new(
+            world.clone(),
+            Vector3::new(14.0, 64.0, 0.0),
+            &EntityType::MINECART,
+        ));
+        let config = EntityIslandsConfig {
+            unaudited_reach: 0.0,
+            knockback_reach: 0.0,
+        };
+        let mut reaches =
+            resolve(vec![EntityReach::of(&cart, &config)], &config).ok_or("unexpected fallback")?;
+        let area = vehicle_event_area(&reaches[0].body);
+        let listener = AllayEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(area.max.x + 1.0, 64.0, 0.0),
+            &EntityType::ALLAY,
+        ));
+        world.add_entity_silent(listener.clone());
+        let listener_id = listener.get_entity().entity_id;
+        let bounds = listener.get_entity().bounding_box.load();
+        assert!(!overlaps(&area, &bounds));
+        assert!(!reaches[0].links.contains(&listener_id));
+        reaches.push(TickReach::conservative(&bounds, 2.0, Vec::new()));
+        include_vehicle_event_listeners(
+            &mut reaches,
+            [&cart as &dyn EntityBase, listener.as_ref()].into_iter(),
+            &world,
+            &world.entities.load_full(),
+        )
+        .ok_or("unexpected link budget fallback")?;
+        assert!(reaches[0].links.contains(&listener_id));
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[cfg(debug_assertions)]
+    fn tick_and_check_splash_dispatch(
+        cart: &crate::entity::vehicle::minecart::AbstractMinecart,
+        server: &crate::server::Server,
+        islands: &Islands,
+        listener_id: i32,
+        expect_escape: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::Ordering;
+
+        let base = cart.get_entity();
+        OBSERVED_REACH.replace(Some(Vec::new()));
+        enter(islands, base.entity_id);
+        cart.tick(cart, server);
+        leave();
+        let reached = OBSERVED_REACH
+            .take()
+            .ok_or("missing cart reach observations")?;
+        assert!(base.touching_water.load(Ordering::Relaxed));
+        assert!(
+            reached.contains(&listener_id),
+            "no splash reached the loaded listener: {reached:?}"
+        );
+        let own_island = islands
+            .island_of
+            .get(&base.entity_id)
+            .ok_or("cart has no tick island")?;
+        let outside: BTreeSet<_> = reached
+            .into_iter()
+            .filter(|entity_id| islands.island_of.get(entity_id) != Some(own_island))
+            .collect();
+        let expected = expect_escape.then_some(listener_id).into_iter().collect();
+        assert_eq!(outside, expected);
+        Ok(())
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn cart_splash_dispatch_reaches_a_loaded_idle_listener()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::{passive::allay::AllayEntity, vehicle::minecart::AbstractMinecart};
+        use pumpkin_world::chunk::ChunkData;
+        use std::sync::atomic::Ordering;
+
+        let directory = tempfile::tempdir()?;
+        let (server, world) = crate::world::vehicle_tests::vehicle_world(&directory).await?;
+        for (chunk_x, water_x) in [(0, Some(14)), (1, None), (2, Some(12)), (3, None)] {
+            let chunk = ChunkData::empty_sync(chunk_x, 0);
+            if let Some(local_x) = water_x {
+                chunk.set_block_absolute_y(local_x, 64, 8, Block::WATER.default_state.id);
+            }
+            world
+                .level
+                .loaded_chunks
+                .insert(Vector2::new(chunk_x, 0), chunk);
+        }
+
+        let listener = AllayEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(29.5, 64.0, 8.5),
+            &EntityType::ALLAY,
+        ));
+        world.add_entity_silent(listener.clone());
+        let listener_base = listener.get_entity();
+        let listener_id = listener_base.entity_id;
+        let idle = [(listener_id, listener_base.bounding_box.load())];
+        let mut carts = [14.5, 44.5].map(|x| {
+            let start = Vector3::new(x, 65.25, 8.5);
+            let cart = Arc::new(AbstractMinecart::from_entity(Entity::new(
+                world.clone(),
+                start,
+                &EntityType::MINECART,
+            )));
+            world.add_entity_silent(cart.clone());
+            cart.get_entity().set_has_no_gravity(true);
+            (cart, start)
+        });
+        let config = EntityIslandsConfig {
+            unaudited_reach: 0.0,
+            knockback_reach: 0.0,
+        };
+        for _ in 0..2 {
+            for use_event_link in [true, false] {
+                for (cart, start) in &carts {
+                    let base = cart.get_entity();
+                    base.set_pos(*start);
+                    base.velocity.store(Vector3::new(0.0, -0.55, 0.0));
+                    base.first_tick.store(false, Ordering::Relaxed);
+                    base.touching_water.store(false, Ordering::Relaxed);
+                }
+                let reports: Vec<_> = carts
+                    .iter()
+                    .map(|(cart, _)| EntityReach::of(cart.as_ref(), &config))
+                    .collect();
+                let block_checks: Vec<_> = reports
+                    .iter()
+                    .zip(&carts)
+                    .map(|(report, (cart, _))| report.block_write_check(cart.as_ref()))
+                    .collect();
+                let mut reaches = resolve(reports, &config).ok_or("unexpected serial reach")?;
+                include_vehicle_event_listeners(
+                    &mut reaches,
+                    carts
+                        .iter()
+                        .map(|(cart, _)| cart.as_ref() as &dyn EntityBase),
+                    &world,
+                    &world.entities.load_full(),
+                )
+                .ok_or("unexpected link budget fallback")?;
+                prune_block_writes(&world, &mut reaches, &block_checks)
+                    .ok_or("unexpected block write fallback")?;
+                for reach in &reaches {
+                    assert!(!overlaps(&reach.entities, &idle[0].1));
+                    assert!(reach.links.contains(&listener_id));
+                    assert!(reach.block_writes.is_none());
+                }
+                if !use_event_link {
+                    reaches[0].links.retain(|id| *id != listener_id);
+                }
+                let nodes: Vec<_> = carts
+                    .iter()
+                    .map(|(cart, _)| cart.get_entity().entity_id)
+                    .zip(reaches)
+                    .collect();
+                let islands = partition(&nodes, &idle, &[]).ok_or("unexpected serial partition")?;
+                assert_eq!(islands.islands.len(), if use_event_link { 1 } else { 2 });
+                for (index, (cart, _)) in carts.iter().enumerate() {
+                    tick_and_check_splash_dispatch(
+                        cart,
+                        &server,
+                        &islands,
+                        listener_id,
+                        !use_event_link && index == 0,
+                    )?;
+                }
+            }
+            carts.reverse();
+        }
         world.level.shutdown().await;
         Ok(())
     }

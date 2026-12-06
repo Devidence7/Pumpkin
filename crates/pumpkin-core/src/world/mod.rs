@@ -29,6 +29,8 @@ pub mod chunker;
 mod entity_index;
 #[cfg(test)]
 mod item_inventory_tests;
+#[cfg(test)]
+mod jukebox_vehicle_tests;
 pub(crate) use entity_index::EntityIndex;
 pub mod cat_spawner;
 pub mod entity_islands;
@@ -1670,6 +1672,53 @@ impl World {
             seed,
         );
         self.broadcast_packet_except(&[player.gameprofile.id], &packet);
+    }
+
+    pub(crate) fn play_cart_use_sound(
+        &self,
+        actor: &Player,
+        sound: &pumpkin_data::data_component_impl::IdOr<
+            pumpkin_data::data_component_impl::SoundEvent,
+        >,
+        category: SoundCategory,
+        position: &Vector3<f64>,
+        volume: f32,
+        pitch: f32,
+    ) {
+        use pumpkin_data::data_component_impl::IdOr as DataSound;
+
+        let (name, fixed_range) = match sound {
+            DataSound::Id(id) => (id.to_name(), None),
+            DataSound::Value(sound) => (sound.sound_name.as_str(), sound.range),
+        };
+        let range = f64::from(fixed_range.unwrap_or_else(|| volume.max(1.0) * 16.0));
+        let players = self.players.load();
+        let recipients = players.iter().filter(|player| {
+            player.gameprofile.id != actor.gameprofile.id
+                && player.position().squared_distance_to_vec(position) < range * range
+        });
+        let java = CSoundEffect::new(
+            data_to_proto_sound(sound),
+            category,
+            position,
+            volume,
+            pitch,
+            rng().random::<i64>(),
+        );
+        Self::broadcast_java_players(&java, recipients.clone());
+
+        let name = match name.strip_prefix("minecraft:").unwrap_or(name) {
+            "entity.generic.eat" => "random.eat",
+            "entity.generic.drink" => "random.drink",
+            "item.honey_bottle.drink" => "random.drink_honey",
+            "item.spear_wood.use" => "item.wooden_spear.use",
+            name => name,
+        };
+        let bedrock = CPlaySound::once(name, position, volume, pitch);
+        Self::broadcast_bedrock_grouped(
+            &bedrock,
+            recipients.filter_map(|player| player.client.bedrock()),
+        );
     }
 
     pub fn play_sound_fine(
@@ -9420,6 +9469,9 @@ fn block_entity_nbt(block_entity: &dyn BlockEntity) -> NbtCompound {
     block_entity.write_internal(&mut nbt);
     nbt
 }
+
+#[cfg(test)]
+mod minecart_vehicle_tests;
 
 #[cfg(test)]
 mod vehicle_tests;

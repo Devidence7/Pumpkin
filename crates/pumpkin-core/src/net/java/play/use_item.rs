@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::item::items::cart_air_use::{CartAirUseResult, use_cart_in_air};
 use pumpkin_util::{math::wrap_degrees, version::JavaMinecraftVersion};
 
 impl JavaClient {
@@ -34,7 +35,9 @@ impl JavaClient {
         let item_in_hand = inventory.get_stack_in_hand(hand);
         let item_id = item_in_hand.get_item().id;
         let boat = server.item_registry.boat_item(item_id);
-        let vehicle_world = boat.map(|_| player.world());
+        let is_cart = server.item_registry.minecart_item(item_id).is_some();
+        let is_vehicle = boat.is_some() || is_cart;
+        let vehicle_world = is_vehicle.then(|| player.world());
         let vehicle_slot_type = crate::entity::hand_equipment_slot(hand);
         let vehicle_slot = inventory.equipment_slot_index(&vehicle_slot_type);
 
@@ -55,7 +58,7 @@ impl JavaClient {
 
         let (use_yaw, use_pitch) = if version < JavaMinecraftVersion::V_1_21 {
             player.rotation()
-        } else if boat.is_some() {
+        } else if is_vehicle {
             let yaw = wrap_degrees(use_item.yaw);
             let pitch = wrap_degrees(use_item.pitch).clamp(-90.0, 90.0);
             player.get_entity().set_rotation(yaw, pitch);
@@ -63,7 +66,7 @@ impl JavaClient {
         } else {
             (use_item.yaw, use_item.pitch)
         };
-        let (ray_yaw, ray_pitch) = if boat.is_some() {
+        let (ray_yaw, ray_pitch) = if is_vehicle {
             (use_yaw, use_pitch)
         } else {
             (use_item.yaw, use_item.pitch)
@@ -101,7 +104,7 @@ impl JavaClient {
                 if held.uid != item_in_hand.uid || !held.are_equal(&item_in_hand) {
                     return;
                 }
-                if let (Some(boat), Some(world)) = (boat, vehicle_world.as_ref()) {
+                if let Some(world) = vehicle_world.as_ref() {
                     let Some(slot) = vehicle_slot else {
                         return;
                     };
@@ -112,8 +115,10 @@ impl JavaClient {
                     {
                         return;
                     }
-                    let swing =
-                        boat.place_from_hand_in_world(&held, player, use_yaw, use_pitch, hand, world);
+                    let swing = boat.map_or_else(
+                        || use_cart_in_air(player, hand, slot, &held, world) == CartAirUseResult::Equip,
+                        |boat| boat.place_from_hand_in_world(&held, player, use_yaw, use_pitch, hand, world),
+                    );
                     if swing && version >= JavaMinecraftVersion::V_26_3 {
                         player.swing_after_vehicle_interaction(hand, &held, false, world);
                     }
