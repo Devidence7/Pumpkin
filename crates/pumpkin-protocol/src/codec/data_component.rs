@@ -929,17 +929,33 @@ impl DataComponentCodec<Self> for RepairableImpl {
     }
 }
 
+pub(crate) fn write_swing_animation(
+    seq: &mut impl NetworkWriteExt,
+    animation: SwingAnimationType,
+    duration: i32,
+) -> Result<(), WritingError> {
+    // These are Java wire IDs. The numeric NBT form keeps its existing mapping.
+    let animation_id = match animation {
+        SwingAnimationType::None => 0,
+        SwingAnimationType::Whack => 1,
+        SwingAnimationType::Stab => 2,
+    };
+    seq.write_var_int(&VarInt(animation_id))?;
+    seq.write_var_int(&VarInt(duration))
+}
+
 impl DataComponentCodec<Self> for SwingAnimationImpl {
     fn serialize(&self, seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
-        seq.write_var_int(&VarInt::from(self.animation_type.to_id()))?;
-        seq.write_var_int(&VarInt::from(self.duration))
+        write_swing_animation(seq, self.animation_type, self.duration)
     }
 
     fn deserialize(seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
-        let type_id = seq.get_var_int()?.0;
-        let animation_type = SwingAnimationType::from_id(type_id).ok_or_else(|| {
-            ReadingError::Message(format!("Invalid SwingAnimationType id {type_id}"))
-        })?;
+        // Java's ID mapper uses the zero entry for unrecognized IDs.
+        let animation_type = match seq.get_var_int()?.0 {
+            1 => SwingAnimationType::Whack,
+            2 => SwingAnimationType::Stab,
+            _ => SwingAnimationType::None,
+        };
         let duration = seq.get_var_int()?.0;
         Ok(Self {
             animation_type,
@@ -3280,20 +3296,14 @@ impl DataComponentCodec<Self> for BreakSoundImpl {
 
 impl DataComponentCodec<Self> for InteractAnimationImpl {
     fn serialize(&self, seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
-        seq.write_var_int(&VarInt::from(self.animation_type.to_id()))?;
-        seq.write_var_int(&VarInt::from(self.duration))
+        write_swing_animation(seq, self.animation_type, self.duration)
     }
 
     fn deserialize(seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
-        let anim_id = seq.get_var_int()?.0;
-        let animation_type = pumpkin_data::data_component_impl::SwingAnimationType::from_id(
-            anim_id,
-        )
-        .ok_or_else(|| ReadingError::Message(format!("Invalid SwingAnimationType id {anim_id}")))?;
-        let duration = seq.get_var_int()?.0;
+        let animation = SwingAnimationImpl::deserialize(seq)?;
         Ok(Self {
-            animation_type,
-            duration,
+            animation_type: animation.animation_type,
+            duration: animation.duration,
         })
     }
 }

@@ -215,7 +215,7 @@ impl PlayerInventory {
             Hand::Right => EquipmentSlot::MAIN_HAND,
             Hand::Left => EquipmentSlot::OFF_HAND,
         };
-        if source == *destination {
+        if source == *destination || self.equipment_slot_index(destination).is_none() {
             return None;
         }
         let mut main = self
@@ -922,6 +922,19 @@ mod tests {
         let equipment_slots = Arc::new(build_equipment_slots());
         let entity_equipment = Arc::new(Mutex::new(EntityEquipment::new()));
         PlayerInventory::new(entity_equipment, equipment_slots)
+    }
+
+    #[test]
+    fn unmapped_equipment_swap_leaves_the_source_unchanged() {
+        let inv = create_test_inventory();
+        let held = ItemStack::new(1, &Item::STICK);
+        inv.set_stack_in_hand(Hand::Right, held.clone());
+        assert!(
+            inv.swap_equippable(Hand::Right, &EquipmentSlot::BODY, &held, false)
+                .is_none()
+        );
+        assert_eq!(inv.held_item().uid, held.uid);
+        assert!(inv.held_item().are_equal(&held));
     }
 
     #[test]

@@ -679,6 +679,8 @@ pub struct Player {
     pub teleport_id_count: AtomicI32,
     /// The pending teleport information, including the teleport ID and target location.
     pub awaiting_teleport: Mutex<Option<(VarInt, Vector3<f64>)>>,
+    /// Java 26.3 riding teleport whose acknowledgement also carries the rider's look.
+    pub(crate) riding_look_confirmation: AtomicCell<Option<VarInt>>,
     /// The coordinates of the chunk section the player is currently watching.
     pub watched_section: AtomicCell<Cylindrical>,
     /// The last time the player performed an action (for idle timeout).
@@ -687,6 +689,7 @@ pub struct Player {
     pub ping: AtomicU32,
     /// The amount of ticks since the player's last attack.
     pub last_attacked_ticks: AtomicU32,
+    java_swing: std::sync::Mutex<Option<(i32, i32)>>,
     /// The player's last known experience level.
     pub last_sent_xp: AtomicI32,
     pub last_sent_health: AtomicI32,
@@ -988,6 +991,7 @@ impl Player {
             gameprofile,
             client,
             awaiting_teleport: Mutex::new(None),
+            riding_look_confirmation: AtomicCell::new(None),
             breath_manager: BreathManager::default(),
             // TODO: Load this from previous instance
             hunger_manager: HungerManager::default(),
@@ -1036,6 +1040,7 @@ impl Player {
             last_action_time: AtomicCell::new(std::time::Instant::now()),
             ping: AtomicU32::new(0),
             last_attacked_ticks: AtomicU32::new(0),
+            java_swing: std::sync::Mutex::new(None),
             client_loaded: AtomicBool::new(initially_loaded),
             bedrock_spawned: AtomicBool::new(false),
             client_loaded_timeout: AtomicU32::new(if initially_loaded { 0 } else { 60 }),
@@ -1221,6 +1226,14 @@ impl Player {
         self.try_send_client_packet(&CTabList::new(header, footer));
     }
 
+    pub(crate) fn cooldown_group_key(group: &str) -> &str {
+        group
+            .strip_prefix("minecraft:")
+            .or_else(|| group.strip_prefix(':'))
+            .filter(|path| !path.contains(':'))
+            .unwrap_or(group)
+    }
+
     pub fn start_cooldown(&self, group: String, duration: i32) {
         use pumpkin_protocol::{packet::MultiVersionJavaPacket, ser::NetworkReadExt};
 
@@ -1231,7 +1244,7 @@ impl Player {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let start_tick = self.tick_counter.load(Ordering::Relaxed);
             cooldowns.insert(
-                group.clone(),
+                Self::cooldown_group_key(&group).to_owned(),
                 ItemCooldown {
                     start_tick,
                     duration,
@@ -1265,7 +1278,7 @@ impl Player {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     cooldowns
-                        .get(&packet.group)
+                        .get(Self::cooldown_group_key(&packet.group))
                         .is_some_and(|current| {
                             current.start_tick == start_tick && current.duration == duration
                         })
@@ -1284,10 +1297,10 @@ impl Player {
                     let same_group = payload.get_var_int().is_ok_and(|id| {
                         id.0 == CItemCooldown::to_id(pumpkin_data::packet::CURRENT_MC_VERSION)
                             || id.0 == wire_id
-                    }) && payload
-                        .get_str()
-                        .is_ok_and(|group| group.as_ref() == packet.group)
-                        && payload.get_var_int().is_ok()
+                    }) && payload.get_str().is_ok_and(|group| {
+                        Self::cooldown_group_key(group.as_ref())
+                            == Self::cooldown_group_key(&packet.group)
+                    }) && payload.get_var_int().is_ok()
                         && payload.is_empty();
                     let same_legacy_item =
                         translated_item.is_some_and(|item| legacy_item(&data) == Some(item));
@@ -1303,7 +1316,7 @@ impl Player {
             .item_cooldowns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cooldown) = cooldowns.get(group) {
+        if let Some(cooldown) = cooldowns.get(Self::cooldown_group_key(group)) {
             let current_tick = self.tick_counter.load(Ordering::Relaxed);
             let elapsed = current_tick - cooldown.start_tick;
             if elapsed < cooldown.duration {
@@ -1314,6 +1327,7 @@ impl Player {
     }
 
     pub fn is_on_cooldown(&self, group: &str) -> bool {
+        let group = Self::cooldown_group_key(group);
         let mut cooldowns = self
             .item_cooldowns
             .lock()
@@ -1480,6 +1494,10 @@ impl Player {
     /// Bedrock remote-player spawn -> the `PlayerList` entry must precede `AddPlayer`.
     #[must_use]
     pub fn bedrock_spawn_packets(&self) -> (CPlayerList, CAddPlayer) {
+        self.build_bedrock_spawn_packets(false)
+    }
+
+    fn build_bedrock_spawn_packets(&self, tracked: bool) -> (CPlayerList, CAddPlayer) {
         let entity = self.get_entity();
         let entity_id = i64::from(self.entity_id());
         let profile = &self.gameprofile;
@@ -1498,7 +1516,11 @@ impl Player {
             velocity: entity.velocity.load().to_f32_lossy(),
             rotation: Vector2::new(entity.pitch.load(), entity.yaw.load()),
             y_head_rotation: entity.head_yaw.load(),
-            carried_item: (&self.inventory.held_item()).into(),
+            carried_item: if tracked {
+                ItemStack::EMPTY.into()
+            } else {
+                (&self.inventory.held_item()).into()
+            },
             player_game_type: self.gamemode.load().into(),
             entity_data,
             synced_properties: PropertySyncData::default(),
@@ -1515,7 +1537,11 @@ impl Player {
                     walk_speed: 0.1,
                 }],
             },
-            actor_links: entity.bedrock_actor_links(),
+            actor_links: if tracked {
+                Vec::new()
+            } else {
+                entity.bedrock_actor_links()
+            },
             passenger_of_block: None,
             device_id: String::new(),
             build_platform: BuildPlatform::Unknown,
@@ -1640,7 +1666,7 @@ impl Player {
 
         vehicle
             .get_entity()
-            .add_passenger(vehicle.clone(), self.clone());
+            .restore_player_passenger(vehicle.clone(), self.clone());
     }
 
     pub fn clean_up_chunk_tickets(&self, level: &Arc<pumpkin_world::level::Level>) {
@@ -3676,7 +3702,7 @@ impl Player {
         }
     }
 
-    fn get_maximum_flying_ticks(entity: &dyn EntityBase) -> i32 {
+    pub(crate) fn get_maximum_flying_ticks(entity: &dyn EntityBase) -> i32 {
         if entity.get_entity().has_no_gravity() {
             return i32::MAX;
         }
@@ -3696,7 +3722,7 @@ impl Player {
         }
         self.tick_shoulders();
 
-        // Vanilla ServerGamePacketListenerImpl#tick: floating player and vehicle kicks.
+        // Vanilla ServerGamePacketListenerImpl#tick: floating checks.
         if let ClientPlatform::Java(client) = self.client.as_ref() {
             let allow_flight = server
                 .management_hub
@@ -3742,54 +3768,9 @@ impl Player {
                 client.above_ground_tick_count.store(0, Ordering::Relaxed);
             }
 
-            let root_vehicle = self.living_entity.entity.get_root_vehicle();
-            let root_id = root_vehicle.as_ref().map(|v| v.get_entity().entity_id);
-            let previous_vehicle_id = client.last_vehicle_id.swap(root_id);
-            if previous_vehicle_id != root_id {
-                client
-                    .client_vehicle_is_floating
-                    .store(false, Ordering::Relaxed);
-                client
-                    .above_ground_vehicle_tick_count
-                    .store(0, Ordering::Relaxed);
-            }
-
-            if let Some(vehicle) = root_vehicle
-                && !allow_flight
-                && client.client_vehicle_is_floating.load(Ordering::Relaxed)
-                && vehicle
-                    .get_controlling_passenger()
-                    .map(|p| p.get_entity().entity_id)
-                    == Some(self.entity_id())
-            {
-                let ticks = client
-                    .above_ground_vehicle_tick_count
-                    .fetch_add(1, Ordering::Relaxed)
-                    + 1;
-                if ticks > Self::get_maximum_flying_ticks(vehicle.as_ref()) {
-                    self.kick(
-                        DisconnectReason::Kicked,
-                        &TextComponent::translate(
-                            pumpkin_data::translation::java::MULTIPLAYER_DISCONNECT_FLYING,
-                            [],
-                        ),
-                    );
-                    client.reset_flying_ticks();
-                    if client.is_closed() {
-                        warn!(
-                            "{} was kicked for floating a vehicle too long!",
-                            self.gameprofile.name
-                        );
-                        return;
-                    }
-                }
-            } else {
-                client
-                    .client_vehicle_is_floating
-                    .store(false, Ordering::Relaxed);
-                client
-                    .above_ground_vehicle_tick_count
-                    .store(0, Ordering::Relaxed);
+            client.tick_vehicle_floating(self, allow_flight);
+            if client.is_closed() {
+                return;
             }
         }
 
@@ -3839,19 +3820,21 @@ impl Player {
                 self.resync_active_inventory_screen();
             }
         }
-        if let Ok(current_screen_handler_guard) = self.current_screen_handler.try_lock() {
-            let current_screen_handler = current_screen_handler_guard.clone();
-            drop(current_screen_handler_guard);
-            let is_invalid = current_screen_handler
+        if let Ok(active) = self.current_screen_handler.try_lock() {
+            let owner = ScreenOwner {
+                handler: active.clone(),
+                generation: self.screen_handler_generation.load(Ordering::Relaxed),
+            };
+            drop(active);
+            let is_invalid = owner
+                .handler
                 .try_lock()
                 .is_ok_and(|screen_handler| !screen_handler.can_use(self));
 
             if is_invalid {
-                if let Some(p) = self.world().get_player_by_uuid(self.gameprofile.id) {
-                    p.close_handled_screen();
-                }
+                self.close_screen_with_packet(&owner);
             } else {
-                self.try_sync_screen(&current_screen_handler, true);
+                self.try_sync_screen(&owner.handler, true);
             }
         }
 
@@ -5307,7 +5290,7 @@ impl Player {
             .item_cooldowns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cooldown) = cooldowns.get(item_id) {
+        if let Some(cooldown) = cooldowns.get(Self::cooldown_group_key(item_id)) {
             let current_tick = self.tick_counter.load(Ordering::Relaxed);
             let elapsed = current_tick - cooldown.start_tick;
             if elapsed < cooldown.duration {
@@ -5596,12 +5579,19 @@ impl Player {
     /// Rarly used, for example when waking up the player from a bed or their first time spawn. Otherwise, the `teleport` method should be used.
     /// The player should respond with the `SConfirmTeleport` packet.
     pub fn request_teleport(&self, position: Vector3<f64>, yaw: f32, pitch: f32) {
+        let _ = self.commit_requested_teleport(position, yaw, pitch);
+    }
+
+    fn commit_requested_teleport(
+        &self,
+        position: Vector3<f64>,
+        yaw: f32,
+        pitch: f32,
+    ) -> Option<i32> {
         // This is the ultra special magic code used to create the teleport id
         // This returns the old value
         // This operation wraps around on overflow.
-        let Some(server) = self.world().server.upgrade() else {
-            return;
-        };
+        let server = self.world().server.upgrade()?;
         if let Some(player_arc) = self.world().get_player_by_uuid(self.gameprofile.id) {
             let mut event = PlayerTeleportEvent {
                 player: player_arc,
@@ -5611,13 +5601,32 @@ impl Player {
             };
             event = server.plugin_manager.fire_blocking(&server, event);
             if event.cancelled {
-                return;
+                return None;
+            }
+        }
+
+        let entity = self.get_entity();
+        if self.client.bedrock().is_some()
+            && let Some(vehicle) = entity.get_vehicle()
+            && vehicle.get_entity().entity_type.boat.is_some()
+        {
+            let generation = self.teleport_id_count.load(Ordering::Acquire);
+            vehicle
+                .get_entity()
+                .remove_passenger_before_teleport(entity.entity_id);
+            if entity.has_vehicle() || self.teleport_id_count.load(Ordering::Acquire) != generation
+            {
+                tracing::debug!(
+                    entity_id = entity.entity_id,
+                    "Boat exit vetoed or superseded the player teleport"
+                );
+                return None;
             }
         }
 
         let i = self.teleport_id_count.fetch_add(1, Ordering::Relaxed);
         self.chunk_send_epoch.fetch_add(1, Ordering::Relaxed);
-        let teleport_id = i + 1;
+        let teleport_id = i.wrapping_add(1);
         self.living_entity.entity.set_pos(position);
         let entity = &self.living_entity.entity;
         entity.set_rotation(yaw, pitch);
@@ -5658,6 +5667,7 @@ impl Player {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             }
         }
+        Some(teleport_id)
     }
 
     /// `MovePlayer` at the current position and rotation, for the own client and watchers
@@ -8367,9 +8377,124 @@ impl Player {
             && self.world().level_info.load().difficulty != Difficulty::Peaceful
     }
 
+    pub(crate) fn swing_after_vehicle_interaction(
+        &self,
+        hand: Hand,
+        stack: &ItemStack,
+        include_placer: bool,
+        world: &Arc<World>,
+    ) {
+        use pumpkin_data::data_component_impl::InteractAnimationImpl;
+
+        if !Arc::ptr_eq(world, &self.world()) {
+            return;
+        }
+        let animation = stack
+            .get_data_component::<InteractAnimationImpl>()
+            .copied()
+            .unwrap_or_default();
+        if !self.start_java_swing(animation.duration) {
+            return;
+        }
+        self.send_java_swing(hand, animation, include_placer, world);
+        self.last_attacked_ticks.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn swing_java_punch(&self, hand: Hand) {
+        use pumpkin_data::data_component_impl::{InteractAnimationImpl, SwingAnimationImpl};
+
+        let animation = self
+            .inventory()
+            .get_stack_in_hand(hand)
+            .get_data_component::<SwingAnimationImpl>()
+            .copied()
+            .unwrap_or_default();
+        if self.start_java_swing(animation.duration) {
+            self.send_java_swing(
+                hand,
+                InteractAnimationImpl {
+                    animation_type: animation.animation_type,
+                    duration: animation.duration,
+                },
+                false,
+                &self.world(),
+            );
+        }
+        self.last_attacked_ticks.store(0, Ordering::Relaxed);
+    }
+
+    fn send_java_swing(
+        &self,
+        hand: Hand,
+        animation: pumpkin_data::data_component_impl::InteractAnimationImpl,
+        include_actor: bool,
+        world: &Arc<World>,
+    ) {
+        use pumpkin_protocol::java::client::play::CInteractionSwing;
+
+        let java = CInteractionSwing {
+            entity_id: VarInt(self.entity_id()),
+            off_hand: hand == Hand::Left,
+            animation,
+        };
+        if let Some(tracked) = world.entity_tracker.get_tracked_entity(self.entity_id()) {
+            let (_, bedrock) = self.swing_packets(hand);
+            tracked.send_to_tracking_players_editioned(&java, &bedrock, world);
+        }
+        if include_actor && Arc::ptr_eq(world, &self.world()) {
+            self.try_send_client_packet(&java);
+        }
+    }
+
+    fn start_java_swing(&self, animation_duration: i32) -> bool {
+        let tick = self.tick_counter.load(Ordering::Relaxed);
+        let mut swing = self
+            .java_swing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((started, duration)) = *swing {
+            let elapsed = tick.wrapping_sub(started);
+            if elapsed > 0 && elapsed <= duration / 2 {
+                return false;
+            }
+        }
+        let dig_speed = [&StatusEffect::HASTE, &StatusEffect::CONDUIT_POWER]
+            .into_iter()
+            .filter_map(|effect| self.living_entity.get_effect(effect))
+            .map(|effect| i32::from(effect.amplifier))
+            .max();
+        let duration = dig_speed.map_or_else(
+            || {
+                self.living_entity
+                    .get_effect(&StatusEffect::MINING_FATIGUE)
+                    .map_or(animation_duration, |fatigue| {
+                        animation_duration.saturating_add(2 * (1 + i32::from(fatigue.amplifier)))
+                    })
+            },
+            |amplifier| animation_duration.saturating_sub(1 + amplifier),
+        );
+        *swing = Some((tick, duration));
+        true
+    }
+
     /// Swing the hand of the player
     pub fn swing_hand(&self, hand: Hand, all: bool) {
         let world = self.world();
+        let (je_packet, be_packet) = self.swing_packets(hand);
+        if all {
+            world.broadcast_editioned(&je_packet, &be_packet);
+        } else {
+            world.broadcast_packet_except_editioned(&[self.gameprofile.id], &je_packet, &be_packet);
+        }
+    }
+
+    fn swing_packets(
+        &self,
+        hand: Hand,
+    ) -> (
+        pumpkin_protocol::java::client::play::CSwingArm,
+        pumpkin_protocol::bedrock::server::animate::SAnimate,
+    ) {
         let entity_id = self.entity_id();
 
         let je_packet = pumpkin_protocol::java::client::play::CSwingArm::new(
@@ -8385,11 +8510,7 @@ impl Player {
             hand: u8::from(hand == Hand::Left),
         };
 
-        if all {
-            world.broadcast_editioned(&je_packet, &be_packet);
-        } else {
-            world.broadcast_packet_except_editioned(&[self.gameprofile.id], &je_packet, &be_packet);
-        }
+        (je_packet, be_packet)
     }
 
     /// Start using an item (e.g. drawing a bow)
@@ -8943,8 +9064,16 @@ impl EntityBase for Player {
             // Same world
             let yaw = yaw.unwrap_or_else(|| self.living_entity.entity.yaw.load());
             let pitch = pitch.unwrap_or_else(|| self.living_entity.entity.pitch.load());
-            self.request_teleport(position, yaw, pitch);
+            let Some(teleport_id) = self.commit_requested_teleport(position, yaw, pitch) else {
+                return;
+            };
             let entity = self.get_entity();
+            if self.teleport_id_count.load(Ordering::Acquire) != teleport_id
+                || entity.pos.load() != position
+                || !Arc::ptr_eq(&world, &entity.world.load())
+            {
+                return;
+            }
             let chunk_pos = entity.chunk_pos.load();
             entity.world.load().broadcast_to_chunk_except(
                 chunk_pos,
@@ -8989,10 +9118,26 @@ impl EntityBase for Player {
         tracked: bool,
         send: &mut dyn FnMut(bytes::Bytes),
     ) {
-        let (player_list, mut add_player) = self.bedrock_spawn_packets();
-        if tracked {
-            add_player.actor_links.clear();
+        let (player_list, add_player) = self.build_bedrock_spawn_packets(tracked);
+        for data in [
+            client.serialize_packet(&player_list),
+            client.serialize_packet(&add_player),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            send(data);
         }
+        if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_))
+            && !self.tab_list_listed.load(Ordering::Relaxed)
+            && let Ok(data) = client.serialize_packet(&self.bedrock_tab_list_update())
+        {
+            send(data);
+        }
+    }
+
+    fn send_bedrock_spawn_packet(&self, client: &crate::net::bedrock::BedrockClient) {
+        self.send_bedrock_spawn_packets(client, false, &mut |data| client.try_enqueue_packet(data));
         let main_hand = pumpkin_protocol::bedrock::client::CMobEquipment {
             target_runtime_id: (self.entity_id() as u64).into(),
             item: (&self.inventory.held_item()).into(),
@@ -9009,8 +9154,6 @@ impl EntityBase for Player {
         };
         let armor = self.living_entity.bedrock_armor_packet(&[]);
         for data in [
-            client.serialize_packet(&player_list),
-            client.serialize_packet(&add_player),
             client.serialize_packet(&main_hand),
             client.serialize_packet(&off_hand),
             client.serialize_packet(&armor),
@@ -9018,13 +9161,7 @@ impl EntityBase for Player {
         .into_iter()
         .flatten()
         {
-            send(data);
-        }
-        if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_))
-            && !self.tab_list_listed.load(Ordering::Relaxed)
-            && let Ok(data) = client.serialize_packet(&self.bedrock_tab_list_update())
-        {
-            send(data);
+            client.try_enqueue_packet(data);
         }
     }
 

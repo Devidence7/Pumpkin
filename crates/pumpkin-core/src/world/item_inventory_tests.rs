@@ -7366,6 +7366,7 @@ async fn java_drop_updates_the_menu_opened_by_its_listener() -> TestResult {
     );
     let observed = read_inventory_screen(peer).await?;
     assert_eq!(observed.content.get(54), Some(&Item::STICK.id));
+    assert_eq!(observed.slots, [Item::AIR.id]);
     assert_eq!(observed.container_slots, [(1, 54, Item::AIR.id)]);
     world.level.shutdown().await;
     Ok(())

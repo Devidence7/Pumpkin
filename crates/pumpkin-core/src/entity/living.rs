@@ -1215,123 +1215,16 @@ impl LivingEntity {
         );
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep the flag snapshot, guarded publication and one retry together"
-    )]
     pub(crate) fn send_living_bedrock_flags(&self) {
-        use pumpkin_protocol::{
-            bedrock::client::set_actor_data::{
-                CSetActorData, MetadataValue, PropertySyncData, SyncedActorDataList,
-                entity_data_key,
-            },
-            packet::Packet,
-        };
-        use std::cell::Cell;
-
         let world = self.entity.world.load_full();
         let actor = world.get_entity_by_id(self.entity_id());
-        let tracked = world.entity_tracker.get_tracked_entity(self.entity_id());
-        let chunk = self.entity.chunk_pos.load();
-        let is_viewer = |recipient: &super::player::Player| {
-            recipient.entity_id() == self.entity_id()
-                || tracked.as_ref().map_or_else(
-                    || {
-                        recipient
-                            .watched_section
-                            .load()
-                            .is_within_distance(chunk.x, chunk.y)
-                    },
-                    |tracked| tracked.is_seen_by(&recipient.gameprofile.id),
-                )
-        };
-        let keys = [entity_data_key::FLAGS, entity_data_key::FLAGS_TWO];
-        let current_flags = || {
-            let base = self.entity.bedrock_metadata();
-            let species = actor
-                .as_deref()
-                .and_then(EntityBase::get_mob)
-                .and_then(super::mob::Mob::mob_metadata)
-                .map(|metadata| metadata.to_bedrock_actor_data());
-            let word = |data: &SyncedActorDataList, key| match data.0.get(&key) {
-                Some(MetadataValue::Int64(value)) => *value,
-                _ => 0,
-            };
-            keys.map(|key| word(&base, key) | species.as_ref().map_or(0, |data| word(data, key)))
-        };
-
-        for _ in 0..2 {
-            let flags = current_flags();
-            let mut actor_data = SyncedActorDataList::new();
-            for (key, value) in keys.into_iter().zip(flags) {
-                actor_data.set(key, MetadataValue::Int64(value));
-            }
-            let packet = CSetActorData {
-                target_runtime_id: VarULong(self.entity_id() as u64),
-                actor_data,
-                synced_properties: PropertySyncData::default(),
-                tick: VarULong(0),
-            };
-            let changed = Cell::new(false);
-            for recipient in world
-                .players
-                .load()
-                .iter()
-                .filter(|recipient| is_viewer(recipient))
-            {
-                if let Some(client) = recipient.client.bedrock()
-                    && let Ok(data) = client.serialize_packet(&packet)
-                {
-                    let protocol = client.protocol_version.load(Relaxed);
-                    let protocol = if protocol == 0 {
-                        pumpkin_world::CURRENT_BEDROCK_MC_PROTOCOL
-                    } else {
-                        protocol
-                    };
-                    client.try_enqueue_packet_data_filtering(
-                        data,
-                        || {
-                            if self.entity.is_removed()
-                                || !Arc::ptr_eq(&world, &self.entity.world.load())
-                                || !Arc::ptr_eq(&world, &recipient.world())
-                                || !is_viewer(recipient)
-                            {
-                                return None;
-                            }
-                            if current_flags() != flags {
-                                changed.set(true);
-                                return None;
-                            }
-                            Some(())
-                        },
-                        |data| {
-                            let Some((id, payload)) = crate::net::bedrock::split_raw_packet(&data)
-                            else {
-                                return Some(data);
-                            };
-                            if i32::from(id) != CSetActorData::PACKET_ID {
-                                return Some(data);
-                            }
-                            match CSetActorData::without_keys(
-                                &payload,
-                                packet.target_runtime_id,
-                                protocol,
-                                &keys,
-                            ) {
-                                Ok(Some(std::borrow::Cow::Owned(payload))) => {
-                                    crate::net::bedrock::frame_raw_packet(i32::from(id), &payload)
-                                }
-                                Ok(None) => None,
-                                Ok(Some(std::borrow::Cow::Borrowed(_))) | Err(_) => Some(data),
-                            }
-                        },
-                    );
-                }
-            }
-            if !changed.get() {
-                return;
-            }
-        }
+        self.entity
+            .send_bedrock_flags(&world, self.entity.riding_revision(), || {
+                actor
+                    .as_deref()
+                    .and_then(EntityBase::get_mob)
+                    .and_then(super::mob::Mob::mob_metadata)
+            });
     }
 
     pub fn clear_active_hand(&self) {

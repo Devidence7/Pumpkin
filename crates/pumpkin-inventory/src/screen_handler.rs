@@ -683,13 +683,13 @@ pub trait ScreenHandler: Send + Sync {
         let mut prop_vec = vec![];
         for (idx, prop) in behaviour.properties.iter_mut().enumerate() {
             let value = prop.get();
-            if prop.has_changed() {
-                prop_vec.push((idx, value));
-            }
+            prop_vec.push((idx, value, prop.has_changed()));
         }
 
-        for (idx, value) in prop_vec {
-            self.update_tracked_properties(idx as i32, value);
+        for (idx, value, changed) in prop_vec {
+            if changed {
+                self.update_tracked_properties(idx as i32, value);
+            }
             self.check_property_updates(idx as i32, value);
         }
     }
