@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::tag::Taggable;
-use pumpkin_data::world::WorldEvent;
 use pumpkin_data::{Block, BlockDirection, tag};
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::random::RandomGenerator;
@@ -139,9 +138,5 @@ impl FireBlockBase {
         if base.fire_ticks.load(Ordering::Relaxed) >= 0 {
             entity.set_on_fire_for(8.0);
         }
-    }
-
-    fn broken(world: &World, block_pos: BlockPos) {
-        world.sync_world_event(WorldEvent::SoundExtinguishFire, block_pos, 0);
     }
 }

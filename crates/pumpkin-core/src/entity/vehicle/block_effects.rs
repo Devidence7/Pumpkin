@@ -311,9 +311,9 @@ impl Entity {
                             .record_block(&world, carrier, pos, block, state, &server);
                     }
                     if inside_fluid && is_current() {
-                        if fluid == &Fluid::WATER || fluid == &Fluid::FLOWING_WATER {
+                        if fluid == &Fluid::WATER {
                             effects.current.extinguish = true;
-                        } else if fluid == &Fluid::LAVA || fluid == &Fluid::FLOWING_LAVA {
+                        } else if fluid == &Fluid::LAVA {
                             effects.current.lava_contacts += 1;
                         } else {
                             world

@@ -38,8 +38,9 @@ pub(super) fn publish_placement_cooldown(player: &Player, group: &str, cooldown:
         | V::V_1_21_9
         | V::V_1_21_11
         | V::V_26_1
-        | V::V_26_2 => 0x16,
-        V::V_26_3 => COOLDOWN.0,
+        | V::V_26_2
+        | V::V_26_3 => 0x16,
+        V::V_26_4 => COOLDOWN.0,
         // Earlier clients expect a numeric item ID. The translator only remaps
         // the packet ID and would forward an incompatible string group.
         // The server still enforces the group cooldown for those clients.
@@ -198,10 +199,11 @@ mod tests {
     use crate::world::vehicle_tests::{TestResult, java_rider, vehicle_world};
 
     const GROUP: &str = "oak_boat";
-    const COOLDOWN_WIRE_IDS: [(JavaMinecraftVersion, i32); 3] = [
+    const COOLDOWN_WIRE_IDS: [(JavaMinecraftVersion, i32); 4] = [
         (JavaMinecraftVersion::V_1_21_4, 0x17),
         (JavaMinecraftVersion::V_1_21_5, 0x16),
-        (JavaMinecraftVersion::V_26_3, COOLDOWN.0),
+        (JavaMinecraftVersion::V_26_3, 0x16),
+        (JavaMinecraftVersion::V_26_4, COOLDOWN.0),
     ];
 
     struct CooldownReplacement {

@@ -306,7 +306,7 @@ mod tests {
             r#falling: Falling::False,
             r#level: Level::L1,
         }
-        .to_state_id(&Fluid::FLOWING_WATER)
+        .to_state_id(&Fluid::WATER)
     }
 
     #[test]
@@ -376,7 +376,7 @@ mod tests {
 
         FlowingWater.spread_to(
             &world,
-            &Fluid::FLOWING_WATER,
+            &Fluid::WATER,
             &pos,
             FlowingWater.get_flowing(Level::L1, false),
         );

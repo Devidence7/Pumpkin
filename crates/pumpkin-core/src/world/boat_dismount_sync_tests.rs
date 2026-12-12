@@ -91,6 +91,7 @@ async fn read_dismount_packets(
                         Vector3::new(data.get_f64_be()?, data.get_f64_be()?, data.get_f64_be()?);
                     data.get_f32_be()?;
                     data.get_f32_be()?;
+                    data.get_f32_be()?; // Head yaw
                     data.get_bool()?;
                     assert!(data.is_empty());
                     packets.push(DismountPacket::ObserverPosition(position));

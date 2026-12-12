@@ -1228,6 +1228,12 @@ impl MobEntity {
                     attack_damage,
                 );
             }
+            crate::enchantment::EnchantmentHelper::on_post_attack(
+                caller,
+                target,
+                &weapon,
+                DamageType::MOB_ATTACK,
+            );
 
             self.living_entity
                 .last_attacking_id
@@ -1801,7 +1807,11 @@ pub trait Mob: EntityBase + Send + Sync {
 
     fn requires_custom_persistence(&self) -> bool {
         let entity = self.get_entity();
-        entity.has_vehicle() || entity.is_leashed()
+        entity.has_vehicle()
+            || entity.is_leashed()
+            || self
+                .as_raider()
+                .is_some_and(raider::Raider::has_active_raid)
     }
 
     /// Whether daylight burns this mob. Default: entity tag `burn_in_daylight`.
@@ -1872,7 +1882,16 @@ pub trait Mob: EntityBase + Send + Sync {
         self.get_entity().is_sneaking()
     }
 
-    fn remove_when_far_away(&self, _distance_sq: f64) -> bool {
+    fn remove_when_far_away(&self, distance_sq: f64) -> bool {
+        if self
+            .as_raider()
+            .is_some_and(raider::Raider::has_active_raid)
+        {
+            return false;
+        }
+        if let Some(patrol) = self.as_patrolling_monster() {
+            return !patrol.is_patrolling() || distance_sq > 16_384.0;
+        }
         self.as_animal().is_none()
     }
 
@@ -2126,7 +2145,7 @@ pub trait Mob: EntityBase + Send + Sync {
                 let stack = equipment.equipment.get(&slot)?;
                 let shearing_sound = stack
                     .get_data_component::<EquippableImpl>()
-                    .filter(|equippable| equippable.can_be_sheared)?
+                    .filter(|equippable| equippable.can_be_sheared && *equippable.slot == slot)?
                     .shearing_sound
                     .clone();
                 (creative || !prevents_armor_change(stack))
@@ -2161,14 +2180,21 @@ pub trait Mob: EntityBase + Send + Sync {
             },
         );
         let item_id = stack.item.registry_key.to_string();
+        let dropped = !stack.is_empty() && !stack.is_broken();
         entity.spawn_at_location_with_offset(stack, super::average_passenger_attachment(self));
-        player.trigger_advancement(
-            crate::entity::player::advancement::trigger::AdvancementTrigger::PlayerShearedEquipment {
-                entity_type: format!("minecraft:{}", entity.entity_type.resource_name),
-                item_id,
-            },
-        );
-        world.play_sound_event(&shearing_sound, SoundCategory::Neutral, &entity.pos.load());
+        if dropped {
+            player.trigger_advancement(
+                crate::entity::player::advancement::trigger::AdvancementTrigger::PlayerShearedEquipment {
+                    entity_type: format!("minecraft:{}", entity.entity_type.resource_name),
+                    item_id,
+                },
+            );
+        }
+        if let Some(shearing_sound) = &shearing_sound
+            && !entity.is_silent()
+        {
+            world.play_sound_event(shearing_sound, self.mob_sound_source(), &entity.pos.load());
+        }
         Some(true)
     }
 
@@ -2237,6 +2263,24 @@ pub trait Mob: EntityBase + Send + Sync {
     /// See [`EntityBase::is_flapping`].
     fn mob_is_flapping(&self) -> bool {
         false
+    }
+
+    fn default_can_use_portal(&self) -> bool {
+        let entity = self.get_entity();
+        !entity.is_removed()
+            && !entity.has_vehicle()
+            && self.get_mob_entity().living_entity.is_alive()
+            && entity.pose.load() != pumpkin_data::entity::EntityPose::Sleeping
+    }
+
+    /// See [`EntityBase::can_use_portal`].
+    fn mob_can_use_portal(&self) -> bool {
+        self.default_can_use_portal()
+    }
+
+    /// See [`EntityBase::is_affected_by_blocks`].
+    fn mob_is_affected_by_blocks(&self) -> bool {
+        self.get_entity().is_affected_by_blocks()
     }
 
     /// See [`EntityBase::on_flap`].
@@ -2329,6 +2373,11 @@ pub trait Mob: EntityBase + Send + Sync {
     }
 
     fn pick_up_item(&self, item: &crate::entity::item::ItemEntity) {
+        if let Some(raider) = self.as_raider()
+            && raider::try_pick_up_raid_banner(raider, item)
+        {
+            return;
+        }
         equipment::pick_up_item_as_equipment(self, item);
     }
 
@@ -2383,11 +2432,13 @@ pub trait Mob: EntityBase + Send + Sync {
         caller: &dyn EntityBase,
         fall_distance: f64,
         damage_modifier: f32,
+        damage_type: DamageType,
     ) -> bool {
         self.get_mob_entity().living_entity.cause_fall_damage(
             caller,
             fall_distance,
             damage_modifier,
+            damage_type,
         )
     }
 
@@ -2405,6 +2456,8 @@ pub trait Mob: EntityBase + Send + Sync {
         false
     }
 
+    fn on_changed_block(&self, _pos: BlockPos) {}
+
     fn on_removed(&self) {}
 
     /// Runs when the mob dies, before the death effects, where vanilla subclasses override `die`.
@@ -2412,6 +2465,10 @@ pub trait Mob: EntityBase + Send + Sync {
 
     fn get_preferred_weapon_type(&self) -> Option<&'static pumpkin_data::tag::Tag> {
         None
+    }
+
+    fn set_inventory_slot(&self, _slot: usize, _stack: ItemStack) -> bool {
+        false
     }
 
     fn can_replace_current_item(
@@ -3288,6 +3345,14 @@ impl<T: Mob + Send + 'static> EntityBase for T {
         self.mob_is_flapping()
     }
 
+    fn can_use_portal(&self) -> bool {
+        self.mob_can_use_portal()
+    }
+
+    fn is_affected_by_blocks(&self) -> bool {
+        self.mob_is_affected_by_blocks()
+    }
+
     fn on_flap(&self) {
         self.mob_on_flap();
     }
@@ -3444,6 +3509,9 @@ impl<T: Mob + Send + 'static> EntityBase for T {
             return;
         }
 
+        if let Some(raider) = self.as_raider() {
+            raider::tick_raider(raider);
+        }
         mob_entity.living_entity.tick(caller, server);
         self.post_tick();
         if mob_entity.living_entity.entity.tick_count.load(Relaxed)
@@ -3494,6 +3562,9 @@ impl<T: Mob + Send + 'static> EntityBase for T {
         );
         self.post_damage_with_context(damage_type, source, cause);
         if damaged {
+            if let Some(raider) = self.as_raider() {
+                raider::on_raider_damaged(raider, cause.or(source));
+            }
             return self.on_damage_with_context(damage_type, source, cause);
         }
         damaged

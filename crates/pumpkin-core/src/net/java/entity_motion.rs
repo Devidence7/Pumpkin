@@ -35,7 +35,7 @@ impl MotionKind {
         )
     }
 
-    pub(super) fn overlaps(self, other: Self) -> bool {
+    fn overlaps(self, other: Self) -> bool {
         self == other
             || (self.writes_position() && other.writes_position())
             || (self.writes_body_rotation() && other.writes_body_rotation())
@@ -49,6 +49,17 @@ pub(super) struct MotionFrame<'a> {
 }
 
 impl MotionFrame<'_> {
+    pub(super) fn overlaps(&self, expected: MotionKind, version: JavaMinecraftVersion) -> bool {
+        self.kind.overlaps(expected)
+            || (version >= JavaMinecraftVersion::V_26_4
+                && !self.is_teleport
+                && matches!(
+                    (expected, self.kind),
+                    (MotionKind::Absolute, MotionKind::HeadYaw)
+                        | (MotionKind::HeadYaw, MotionKind::Absolute)
+                ))
+    }
+
     /// A translated frame acknowledges repair only if it represents the encoded correction.
     pub(super) fn verifies(
         &self,
@@ -62,7 +73,9 @@ impl MotionFrame<'_> {
         if self.kind != kind {
             return false;
         }
-        if kind != MotionKind::Absolute || version < JavaMinecraftVersion::V_1_21_2 {
+        if kind != MotionKind::Absolute
+            || !(JavaMinecraftVersion::V_1_21_2..JavaMinecraftVersion::V_26_3).contains(&version)
+        {
             return self.body == expected_body;
         }
 
@@ -165,7 +178,8 @@ const fn motion_ids(version: JavaMinecraftVersion) -> Option<[i32; 8]> {
         V::V_1_21_5 | V::V_1_21_6 | V::V_1_21_7 => [0x76, 0x1f, 0x2e, 0x2f, 0x31, 0x30, 0x5e, 0x4c],
         V::V_1_21_9 | V::V_1_21_11 => [0x7b, 0x23, 0x33, 0x34, 0x36, 0x35, 0x63, 0x51],
         V::V_26_1 | V::V_26_2 => [0x7d, 0x23, 0x35, 0x36, 0x38, 0x37, 0x65, 0x53],
-        V::V_26_3 => [
+        V::V_26_3 => [0x80, 0x23, 0x36, 0x37, 0x39, 0x38, 0x67, 0x55],
+        V::V_26_4 => [
             play::TELEPORT_ENTITY.0,
             play::ENTITY_POSITION_SYNC.0,
             play::MOVE_ENTITY_POS.0,
@@ -195,7 +209,7 @@ mod tests {
         native: &[u8],
         expected_body: &[u8],
     ) -> bool {
-        motion_frame_for_actor(native, V::V_26_3, actor)
+        motion_frame_for_actor(native, pumpkin_data::packet::CURRENT_MC_VERSION, actor)
             .zip(motion_frame_for_actor(outgoing, version, actor))
             .is_some_and(|(source, outgoing)| {
                 outgoing.verifies(version, source.kind, expected_body)
@@ -231,7 +245,7 @@ mod tests {
     #[test]
     fn legacy_repair_requires_the_correct_kind_and_values() {
         // Protocol 764 uses ROTATE_HEAD 0x44 and SET_ENTITY_MOTION 0x56.
-        let native_head = [0x55, 7, 64];
+        let native_head = [play::ROTATE_HEAD.0 as u8, 7, 64];
         let expected = [7, 64];
         assert!(verifies_translated_motion(
             &[0x44, 7, 64],
@@ -260,7 +274,7 @@ mod tests {
     fn a_relative_legacy_teleport_cannot_acknowledge_an_absolute_repair() {
         // The 1.21.4 absolute position sync frame has six doubles, two floats,
         // and on-ground. Its teleport counterpart inserts four relative flag bytes.
-        let native_position = [0x23, 7];
+        let native_position = [play::ENTITY_POSITION_SYNC.0 as u8, 7];
         let mut absolute = [0; 58];
         absolute[0] = 7;
         absolute[57] = 1;

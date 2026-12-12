@@ -957,6 +957,12 @@ impl BoatEntity {
 }
 
 impl EntityBase for BoatEntity {
+    fn on_remove(&self, reason: crate::entity::RemovalReason) {
+        if let Some(container) = &self.inventory {
+            container.drop_on_removal(&self.vehicle.entity, reason);
+        }
+    }
+
     fn bedrock_y_offset(&self) -> f64 {
         BEDROCK_BOAT_ORIGIN_Y
     }
@@ -1349,21 +1355,9 @@ impl EntityBase for BoatEntity {
             return false;
         }
         if destroys {
-            let location = entity.pos.load();
-            let position = entity.block_pos.load();
             self.vehicle.kill();
             if world.level_info.load().game_rules.entity_drops {
-                if let Some(container) = &self.inventory
-                    && container.claim_drops()
-                {
-                    container.unpack_loot(&crate::world::loot::LootContextParameters {
-                        world: Some(&world),
-                        position: Some(location),
-                        ..Default::default()
-                    });
-                    let inventory: Arc<dyn Inventory> = container.clone();
-                    world.scatter_inventory(&position, &inventory);
-                }
+                let position = self.vehicle.entity.block_pos.load();
                 if let Some(item) =
                     Item::from_registry_key(self.vehicle.entity.entity_type.resource_name)
                 {

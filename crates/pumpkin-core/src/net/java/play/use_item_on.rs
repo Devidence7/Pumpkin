@@ -53,6 +53,8 @@ impl JavaClient {
                 InteractAction::RightClickBlock,
                 block,
                 Some(position),
+                Some(face),
+                hand,
             );
 
             send_cancellable_blocking! {{
@@ -101,6 +103,8 @@ impl JavaClient {
             InteractAction::RightClickBlock,
             block,
             Some(position),
+            Some(face),
+            hand,
         );
 
         send_cancellable_blocking! {{
@@ -256,6 +260,8 @@ impl JavaClient {
                 InteractAction::RightClickBlock,
                 block,
                 Some(position),
+                Some(face),
+                hand,
             );
             let event = server.plugin_manager.fire_blocking(server, event);
             if !event.cancelled && is_current() && !player.get_entity().is_sneaking() {

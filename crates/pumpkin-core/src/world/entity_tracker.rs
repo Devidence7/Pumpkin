@@ -795,17 +795,28 @@ impl TrackedEntity {
                 &CUpdateEntityPosRot::new(id, delta, yaw, pitch, on_ground),
                 update,
             ),
-            MoveSync::Absolute => self.send_java_update(
-                &CEntityPositionSync::new(
-                    id,
-                    update.position,
-                    update.entity.velocity.load(),
-                    update.entity.yaw.load(),
-                    update.entity.pitch.load(),
-                    on_ground,
-                ),
-                update,
-            ),
+            MoveSync::Absolute => {
+                let entity = update.entity;
+                let head_yaw = entity.head_yaw.load();
+                let sent = self.send_java_update(
+                    &CEntityPositionSync::new(
+                        id,
+                        update.position,
+                        entity.velocity.load(),
+                        entity.yaw.load(),
+                        entity.pitch.load(),
+                        head_yaw,
+                        on_ground,
+                    ),
+                    update,
+                );
+                if sent && let Some(_motion_guard) = update.lock_if_current() {
+                    entity
+                        .last_sent_head_yaw
+                        .store(pack_degrees(head_yaw), Relaxed);
+                }
+                sent
+            }
         }
     }
 
@@ -1181,6 +1192,7 @@ impl TrackedEntity {
                 entity.velocity.load(),
                 entity.yaw.load(),
                 entity.pitch.load(),
+                entity.head_yaw.load(),
                 entity.on_ground.load(Relaxed),
             )
         };
@@ -2598,7 +2610,7 @@ mod tests {
         let displaced = CENTER.add_raw(0.125, 0.0, 0.0);
         let position_body = |id| {
             let mut body = Vec::new();
-            CEntityPositionSync::new(VarInt(id), CENTER, Vector3::default(), 0.0, 0.0, false)
+            CEntityPositionSync::new(VarInt(id), CENTER, Vector3::default(), 0.0, 0.0, 0.0, false)
                 .write_packet_data(&mut body, &CURRENT_MC_VERSION)?;
             Ok::<_, WritingError>(Bytes::from(body))
         };

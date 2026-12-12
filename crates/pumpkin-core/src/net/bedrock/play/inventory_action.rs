@@ -25,7 +25,7 @@ impl BoatBlockClick<'_> {
             && current.are_equal(&self.source)
     }
 
-    fn handle(&self) -> bool {
+    fn handle(&self, hand: Hand) -> bool {
         let Self {
             player,
             server,
@@ -45,11 +45,14 @@ impl BoatBlockClick<'_> {
                 && self.source_slot_is_current()
                 && world.get_block(position) == block
         };
+        let face = BedrockClient::interaction_face(data.block_face);
         let event = PlayerInteractEvent::new(
             player,
             InteractAction::RightClickBlock,
             block,
             Some(*position),
+            Some(face),
+            hand,
         );
         let event = server.plugin_manager.fire_blocking(server, event);
         if event.cancelled || !source_is_current() {
@@ -66,7 +69,6 @@ impl BoatBlockClick<'_> {
                 });
         }
 
-        let face = BedrockClient::interaction_face(data.block_face);
         let hit = BlockHitResult {
             face: &face,
             cursor_pos: &data.click_position,
@@ -136,7 +138,7 @@ impl BedrockClient {
                     slot,
                     source: held,
                 }
-                .handle(),
+                .handle(hand),
             );
         }
 
@@ -146,8 +148,14 @@ impl BedrockClient {
         if player.gamemode.load() == GameMode::Spectator {
             return Some(false);
         }
-        let event =
-            PlayerInteractEvent::new(player, InteractAction::RightClickAir, &Block::AIR, None);
+        let event = PlayerInteractEvent::new(
+            player,
+            InteractAction::RightClickAir,
+            &Block::AIR,
+            None,
+            None,
+            hand,
+        );
         let event = server.plugin_manager.fire_blocking(&server, event);
         let current = inventory.get_slot(slot);
         if event.cancelled
@@ -513,6 +521,8 @@ impl BedrockClient {
                         InteractAction::RightClickAir,
                         &pumpkin_data::Block::AIR,
                         None,
+                        None,
+                        hand,
                     );
 
                     let stack_for_use = held.clone();
@@ -645,7 +655,7 @@ impl BedrockClient {
                     player.get_entity().is_sneaking(),
                 );
                 event = server.plugin_manager.fire_blocking(&server, event);
-                if event.cancelled {
+                if event.cancelled || event.target.get_entity().is_removed() {
                     return;
                 }
 
