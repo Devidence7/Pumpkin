@@ -9,32 +9,79 @@ env:
   CARGO_NDK_PLATFORM: "24"
   RUSTFLAGS: "-Dwarnings"
 jobs:
-  compare:
+  binary:
     if: github.repository == 'Devidence7/Pumpkin'
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.verify.outputs.digest }}
+      artifact: ${{ steps.verify.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: inputs
+        run: |
+          rustup update stable
+          rustup default stable
+          key=$( { git ls-tree HEAD | grep -v $'\t.github$'; rustc -Vv; echo "$CARGO_NDK_PLATFORM $RUSTFLAGS"; } | sha256sum | cut -d' ' -f1)
+          echo "key=android-rsa-x86_64-r30-cargo-ndk-4.1.2-$key" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: restore
+        with:
+          path: probe*
+          key: ${{ steps.inputs.outputs.key }}
+      - uses: nttld/setup-ndk@v1
+        if: steps.restore.outputs.cache-hit != 'true'
+        with:
+          ndk-version: r30
+      - name: Build once for both emulators
+        if: steps.restore.outputs.cache-hit != 'true'
+        run: |
+          rustup target add x86_64-linux-android
+          cargo install cargo-ndk --version 4.1.2
+          cargo ndk -t x86_64 test --locked --workspace --no-run
+          mapfile -t binaries < <(find target/x86_64-linux-android/debug -type f -name 'pumpkin_core-*' -executable)
+          test "${#binaries[@]}" -eq 1
+          cp "${binaries[0]}" probe
+          git rev-parse HEAD > probe.commit
+          sha256sum probe > probe.sha256
+      - id: verify
+        run: |
+          sha256sum -c probe.sha256
+          cat probe.commit probe.sha256
+          echo "digest=$(cut -d' ' -f1 probe.sha256)" >> "$GITHUB_OUTPUT"
+          echo "artifact=android-x86_64-$(cat probe.commit)-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/save@v6
+        if: steps.restore.outputs.cache-hit != 'true'
+        with:
+          path: probe*
+          key: ${{ steps.inputs.outputs.key }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.verify.outputs.artifact }}
+          path: probe*
+          retention-days: 14
+          if-no-files-found: error
+  compare:
+    needs: binary
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         replica: [1, 2]
+        arm: [A, B]
     env:
-      REPLICA: ${{ matrix.replica }}
+      ARM: ${{ matrix.arm }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: |
-          rustup update stable
-          rustup default stable
-          rustup target add x86_64-linux-android
-      - uses: nttld/setup-ndk@v1
+      - uses: actions/download-artifact@v8
         with:
-          ndk-version: r30
-      - run: cargo install cargo-ndk --version 4.1.2
+          name: ${{ needs.binary.outputs.artifact }}
       - run: |
-          cargo ndk -t x86_64 test --locked --workspace --no-run
-          find target/x86_64-linux-android/debug -type f -name 'pumpkin_core-*' -executable > binaries.txt
-          cat binaries.txt
-          test "$(wc -l < binaries.txt)" -eq 1
+          echo "${{ needs.binary.outputs.digest }}  probe" | sha256sum -c -
+          cat probe.commit
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -53,3 +100,9 @@ jobs:
           force-avd-creation: false
           emulator-options: -no-snapshot-load -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
           script: bash .github/scripts/android-rsa-ab.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: trace-${{ matrix.arm }}-${{ matrix.replica }}-${{ github.run_attempt }}
+          path: sample.log
+          retention-days: 14

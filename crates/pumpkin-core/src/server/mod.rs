@@ -442,11 +442,27 @@ impl Server {
         };
         let server = Arc::new(server);
 
+        let selected = matches!(
+            std::thread::current().name(),
+            Some(
+                "entity::mob::warden::tests::java_observer_receives_attack_event_for_the_warden"
+                    | "entity::mob::warden::tests::restored_vibration_retries_particle_once_and_delivers_after_pose_change"
+                    | "world::scoreboard::server_tests::a_plugin_scoreboard_is_isolated_from_shared_updates"
+            )
+        );
+        if selected && let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status
+                .lines()
+                .filter(|s| s.starts_with("Threads:") || s.starts_with("VmRSS:"))
+            {
+                eprintln!("RESOURCE {:?} {line}", std::thread::current().name());
+            }
+        }
         crate::rsa_trace("server_ready");
         // Fetch / generate keys in background tasks to avoid blocking startup
         let server_clone = server.clone();
         server.spawn_task(async move {
-            if std::env::var("RSA_ARM").as_deref() == Ok("B") {
+            if selected && std::env::var("RSA_ARM").as_deref() == Ok("B") {
                 server_clone.get_or_init_key_store().await;
             } else {
                 crate::rsa_trace("rsa_start");
