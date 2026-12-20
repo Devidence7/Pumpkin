@@ -62,6 +62,23 @@ pub mod logging;
 pub mod net;
 pub mod plugin;
 pub mod server;
+
+fn rsa_trace(event: &str) {
+    rsa_event(&std::thread::current(), event);
+}
+
+fn rsa_event(owner: &std::thread::Thread, event: &str) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let us = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros();
+    eprintln!(
+        "TRACE {us} {} {:?} {event}",
+        owner.name().unwrap_or("unknown"),
+        std::thread::current().id()
+    );
+}
 pub mod telemetry;
 pub mod update_checker;
 pub mod world;

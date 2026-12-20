@@ -114,18 +114,21 @@ pub(crate) mod test_support {
             MultiVersionJavaPacket, java::client::play::CKeepAlive, ser::NetworkReadExt,
         };
 
+        crate::rsa_trace("read_start");
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let mut packets = Vec::new();
             loop {
                 let packet = decoder.get_raw_packet().await?;
                 if packet.id == CKeepAlive::to_id(version) {
+                    crate::rsa_trace("marker");
                     assert_eq!(packet.payload.as_ref().get_i64_be()?, marker);
                     return Ok(packets);
                 }
                 packets.push(packet);
             }
         })
-        .await?
+        .await
+        .inspect_err(|_| crate::rsa_trace("timeout"))?
     }
 
     pub async fn wait_for_java_packets(

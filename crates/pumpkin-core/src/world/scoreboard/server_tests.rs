@@ -152,11 +152,15 @@ impl Client {
         let java = self.player.client.java().ok_or("a Java client")?;
         assert!(java.try_enqueue_raw_packet_direct(MARKER, &[]));
         java.flush_channel();
+        crate::rsa_trace("read_start");
         let mut packets = Vec::new();
         loop {
             let next = self.packets.get_raw_packet();
-            let packet = tokio::time::timeout(Duration::from_secs(10), next).await??;
+            let packet = tokio::time::timeout(Duration::from_secs(10), next)
+                .await
+                .inspect_err(|_| crate::rsa_trace("timeout"))??;
             if packet.id == MARKER {
+                crate::rsa_trace("marker");
                 return Ok(packets);
             }
             packets.push(packet);
@@ -460,6 +464,10 @@ async fn a_plugin_scoreboard_is_isolated_from_shared_updates() -> TestResult {
         .map_err(|error| error.message.get_text())?;
     private_state.apply(&private.received().await?)?;
     assert!(!private_state.objectives.contains("kills"));
+    // Account for all key generation work after the packet assertions.
+    if std::env::var("RSA_ARM").as_deref() == Ok("B") {
+        server.get_or_init_key_store().await;
+    }
     shutdown(&server).await;
     Ok(())
 }

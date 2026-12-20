@@ -442,11 +442,18 @@ impl Server {
         };
         let server = Arc::new(server);
 
+        crate::rsa_trace("server_ready");
         // Fetch / generate keys in background tasks to avoid blocking startup
         let server_clone = server.clone();
         server.spawn_task(async move {
-            let key_store = Arc::new(KeyStore::new());
-            let _ = server_clone.key_store.set(key_store);
+            if std::env::var("RSA_ARM").as_deref() == Ok("B") {
+                server_clone.get_or_init_key_store().await;
+            } else {
+                crate::rsa_trace("rsa_start");
+                let key_store = Arc::new(KeyStore::new());
+                crate::rsa_trace("rsa_end");
+                let _ = server_clone.key_store.set(key_store);
+            }
         });
 
         if server.basic_config.allow_chat_reports {
@@ -1891,12 +1898,16 @@ impl Server {
         &self.listing
     }
 
-    async fn get_or_init_key_store(&self) -> &Arc<KeyStore> {
+    pub(crate) async fn get_or_init_key_store(&self) -> &Arc<KeyStore> {
         self.key_store
             .get_or_init(|| async {
                 let (tx, rx) = tokio::sync::oneshot::channel();
+                let owner = std::thread::current();
                 self.compute_pool.spawn(move || {
-                    let _ = tx.send(Arc::new(KeyStore::new()));
+                    crate::rsa_event(&owner, "rsa_start");
+                    let keys = Arc::new(KeyStore::new());
+                    crate::rsa_event(&owner, "rsa_end");
+                    let _ = tx.send(keys);
                 });
                 rx.await.unwrap_or_else(|_| Arc::new(KeyStore::new()))
             })

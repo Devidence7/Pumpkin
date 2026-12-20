@@ -547,6 +547,7 @@ impl FlushState {
                 }
                 return Err(err);
             }
+            crate::rsa_trace("flushed");
             self.unflushed = false;
             self.last_tcp_flush = Instant::now();
             for completion in self.on_flush.drain(..) {
@@ -768,6 +769,7 @@ pub(super) async fn run_outgoing_packet_writer<W: AsyncWrite + Unpin + Send + 's
     };
     let mut state = FlushState::new();
 
+    crate::rsa_trace("writer_start");
     let mut flush_interval = tokio::time::interval(TICK_FLUSH_INTERVAL);
     flush_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // `interval` fires immediately; skip so an empty connection is not flushed.

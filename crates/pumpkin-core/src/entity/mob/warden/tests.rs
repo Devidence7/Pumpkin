@@ -525,6 +525,10 @@ async fn java_observer_receives_attack_event_for_the_warden() -> TestResult {
             .count(),
         1
     );
+    // Account for all key generation work after the packet assertions.
+    if std::env::var("RSA_ARM").as_deref() == Ok("B") {
+        server.get_or_init_key_store().await;
+    }
     world.level.shutdown().await;
     Ok(())
 }
@@ -663,6 +667,10 @@ async fn restored_vibration_retries_particle_once_and_delivers_after_pose_change
             .count(),
         1
     );
+    // Account for all key generation work after the packet assertions.
+    if std::env::var("RSA_ARM").as_deref() == Ok("B") {
+        server.get_or_init_key_store().await;
+    }
     world.level.shutdown().await;
     Ok(())
 }
